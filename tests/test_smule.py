@@ -10,6 +10,7 @@ from smule_auto.constants import STRUCTURE_PATH
 from smule_auto.smule import (
     HELPERS_JS,
     STRUCTURE_JS,
+    _chromium_sandbox_enabled,
     _resolve_language,
     ensure_upload_page,
     inject_structure,
@@ -157,6 +158,15 @@ class SmuleStagingLogicTests(unittest.TestCase):
             ensure_upload_page(page, job, log=noop_log, headless=True)
         self.assertIn("headless", str(ctx.exception))
         self.assertIn("not logged in", str(ctx.exception))
+
+    def test_chromium_sandbox_defaults_on_windows(self) -> None:
+        job = Job(dir=Path("."), data={})
+        self.assertTrue(_chromium_sandbox_enabled(job, platform_name="nt"))
+        self.assertFalse(_chromium_sandbox_enabled(job, platform_name="posix"))
+        override_off = Job(dir=Path("."), data={"smule": {"chromium_sandbox": False}})
+        self.assertFalse(_chromium_sandbox_enabled(override_off, platform_name="nt"))
+        override_on = Job(dir=Path("."), data={"smule": {"chromium_sandbox": "true"}})
+        self.assertTrue(_chromium_sandbox_enabled(override_on, platform_name="posix"))
 
     def test_resolve_language_normalizes_locale_codes(self) -> None:
         job = Job(

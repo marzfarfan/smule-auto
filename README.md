@@ -517,6 +517,16 @@ reported as warnings and do not fail verification. Results are written to
 - Override with `--profile-dir <dir>` at `init`, `smule.profile_dir` in
   `job.json`, or environment variable `SMULE_AUTO_PROFILE_DIR`
 - Browser channel: `smule.channel` (`chrome` by default)
+- Chrome sandbox: enabled by default on Windows (`smule.chromium_sandbox`
+  defaults to `null`, which means auto: `true` on Windows, `false` on
+  POSIX/root-container setups). This avoids Playwright's `--no-sandbox` flag
+  and Chrome's "unsupported command-line flag" infobar. Set
+  `"chromium_sandbox": true` or `false` in `job.json` under `smule` to force it.
+
+If Smule's login screen takes a few seconds to appear, wait for it to finish
+rendering. If a Google/Facebook/Apple sign-in popup is blank or blocked, use
+**Sign in with Email** in the same Chrome window. The session is stored only in
+the persistent profile; no credentials are written to `job.json` or work files.
 
 Protect this profile directory: it contains your Smule session. Do not commit
 it or share it. No passwords are stored in `job.json` or work files.
@@ -776,6 +786,7 @@ Generated work files, media, local jobs, and browser profiles are ignored by
 | `Could not launch Chrome` | Install Google Chrome, or run `playwright install chromium` and set `smule.channel` to `chromium` in `job.json`. |
 | `Smule session is not logged in, and the browser is headless` | Run `stage` headed once and log in manually. The persistent profile is reused afterwards. |
 | Login times out | Increase `--login-timeout` / `smule.login_timeout_sec`, or finish login in the open Chrome window. |
+| Chrome shows `unsupported command-line flag: --no-sandbox` or the login page looks blank | Update to the latest version and retry; Windows now enables Chrome's sandbox by default, which removes the `--no-sandbox` infobar. If you are on Linux/root, set `smule.chromium_sandbox` explicitly in `job.json`. Wait a few seconds for the login screen to render, and if a social-login popup is blank, use **Sign in with Email** instead. |
 | `Could not find Smule's Redux store` | Smule may still be loading or changed its frontend. Wait, retry, and inspect `work/stage_error.png/json`. |
 | `Smule language ... was not found` | Set `smule.language` in `job.json` to an id/name printed in the error (the error lists available ids/examples). |
 | Genre lookup fails or wrong genre | Set the id explicitly: `--genre "Malay Pop=632"` or edit `job.json` `genres` to `{"id": 632, "label": "Malay Pop"}`. |

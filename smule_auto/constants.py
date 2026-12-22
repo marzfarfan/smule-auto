@@ -89,4 +89,5 @@ DEFAULT_SMULE = {
     "login_timeout_sec": 600,
     "save_timeout_sec": 900,
     "language": None,
+    "chromium_sandbox": None,
 }

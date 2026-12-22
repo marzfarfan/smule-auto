@@ -9,6 +9,7 @@ and can verify the saved arrangement on the edit page.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import urllib.parse
@@ -344,6 +345,25 @@ VERIFY_JS = r"""
 # ---------------------------------------------------------------------------
 
 
+def _chromium_sandbox_enabled(job: Job, *, platform_name: str | None = None) -> bool:
+    """Return whether Chrome's renderer sandbox should be enabled.
+
+    Playwright disables Chromium's sandbox by default and passes
+    ``--no-sandbox``. On Windows that shows Chrome's "unsupported command-line
+    flag" infobar and can interfere with login pages, so enable the sandbox by
+    default there. It can still be overridden explicitly via
+    ``smule.chromium_sandbox`` for unusual environments (for example running as
+    root in a Linux container).
+    """
+
+    value = job.smule_opt("chromium_sandbox", None)
+    if value is None:
+        return (platform_name or os.name) == "nt"
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
 @contextmanager
 def browser_context(job: Job, *, headless: bool | None = None) -> Iterator[Any]:
     try:
@@ -367,6 +387,7 @@ def browser_context(job: Job, *, headless: bool | None = None) -> Iterator[Any]:
                 channel=channel,
                 headless=headless_value,
                 viewport={"width": 1440, "height": 1000},
+                chromium_sandbox=_chromium_sandbox_enabled(job),
             )
         except Exception as exc:
             message = str(exc)
@@ -506,9 +527,24 @@ def ensure_upload_page(
                 "log in manually in the opened Chrome window, then retry."
             )
         timeout = float(login_timeout_sec if login_timeout_sec is not None else job.smule_opt("login_timeout_sec", 600))
+        # Wait for the login screen to actually render before prompting. The
+        # page can take several seconds on a slow connection; prompting too
+        # early makes the newly opened window look blank/broken.
+        log("Waiting for Smule's login screen to finish rendering...")
+        try:
+            page.wait_for_function(
+                """() => {
+                  const t = (document.body && document.body.innerText) || '';
+                  return /sign up or log in|sign in with|log in with/i.test(t);
+                }""",
+                timeout=30000,
+            )
+        except Exception:
+            pass
         log("=" * 68)
         log("MANUAL LOGIN REQUIRED")
         log("A Chrome window is open on Smule. Log in to your Smule account there.")
+        log("If Google/Facebook/Apple sign-in opens a blank popup, try 'Sign in with Email' instead.")
         log(f"Your session will be saved in the persistent profile: {job.smule_opt('profile_dir') or default_profile_dir()}")
         log(f"Waiting up to {int(timeout)} seconds for login to complete...")
         log("=" * 68)
