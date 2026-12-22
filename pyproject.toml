@@ -35,5 +35,10 @@ dependencies = [
 [project.scripts]
 smule-auto = "smule_auto.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/marzfarfan/smule-auto"
+Source = "https://github.com/marzfarfan/smule-auto"
+Issues = "https://github.com/marzfarfan/smule-auto/issues"
+
 [tool.setuptools.packages.find]
 include = ["smule_auto*"]

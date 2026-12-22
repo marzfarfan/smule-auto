@@ -1,5 +1,7 @@
 # smule-auto
 
+[![CI](https://github.com/marzfarfan/smule-auto/actions/workflows/ci.yml/badge.svg)](https://github.com/marzfarfan/smule-auto/actions/workflows/ci.yml)
+
 Semi-automated Smule karaoke arrangement preparation and upload staging.
 
 `smule-auto` takes an instrumental (minus-one), a vocals-only stem, optional
@@ -724,13 +726,15 @@ guidelines.
 
 ## Publishing to a repository
 
-The project is self-contained in this folder (`smule-auto/`). It has no git
-repository yet.
+The reference repository is published at
+<https://github.com/marzfarfan/smule-auto>. To publish your own copy or fork:
 
 1. **Check for private/generated files before committing.**
 
+   Start from a clone of your target repository, or from a downloaded copy of
+   this folder with `git init -b main`. Then inspect:
+
    ```bash
-   git init -b main
    git status --ignored
    ```
 
@@ -741,14 +745,11 @@ repository yet.
 
 2. **Update project metadata if desired.**
 
-   - `pyproject.toml`: package name, authors, URLs, description
+   - `pyproject.toml`: package name, authors, description, and `[project.urls]`
+     (currently pointing to the reference repository)
    - `LICENSE`: copyright holder/year (MIT is included as a default)
-   - `README.md`: repository/contact details
+   - `README.md`: repository/contact details and CI badge URL
    - `CONTRIBUTING.md`: project-specific contribution notes if desired
-
-   Add `[project.urls]` (Homepage, Source, Issues) to `pyproject.toml` after the
-   repository URL exists; no placeholder URLs are included in the initial
-   manifest.
 
 3. **Commit locally.**
 
