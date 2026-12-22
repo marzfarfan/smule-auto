@@ -221,9 +221,11 @@ smule-auto verify --job jobs/my-song
 
 1. Chrome opens with a persistent profile (default
    `~/.smule-auto/chrome-profile`).
-2. If you are not logged in, `stage` prints a manual-login prompt and waits
-   (`login_timeout_sec`, default 600 seconds). Log in to Smule in that Chrome
-   window. The session is reused on later runs.
+2. If you are not logged in, `stage` waits for Smule's login screen to finish
+   rendering, then prints a manual-login prompt and waits (`login_timeout_sec`,
+   default 600 seconds). Log in to Smule in that Chrome window. You should see
+   `Login detected.` and `Upload page ready (logged in).` before the upload
+   starts. The session is reused on later runs.
 3. It uploads **only** `work/instrumental_upload.mp3`.
 4. It fills title, artist, cover, language, genres, and tags.
 5. It injects the final lyric text, timestamps, and default duet/group parts.
@@ -523,13 +525,122 @@ reported as warnings and do not fail verification. Results are written to
   and Chrome's "unsupported command-line flag" infobar. Set
   `"chromium_sandbox": true` or `false` in `job.json` under `smule` to force it.
 
-If Smule's login screen takes a few seconds to appear, wait for it to finish
-rendering. If a Google/Facebook/Apple sign-in popup is blank or blocked, use
-**Sign in with Email** in the same Chrome window. The session is stored only in
-the persistent profile; no credentials are written to `job.json` or work files.
-
 Protect this profile directory: it contains your Smule session. Do not commit
 it or share it. No passwords are stored in `job.json` or work files.
+
+#### What a successful login looks like
+
+Run `stage` headed (omit `--headless`) and keep the terminal and Chrome window
+open while logging in. The terminal should print, in order:
+
+```text
+Opening https://www.smule.com/s/upload ...
+Waiting for Smule's login screen to finish rendering...
+====================================================================
+MANUAL LOGIN REQUIRED
+A Chrome window is open on Smule. Log in to your Smule account there.
+If Google/Facebook/Apple sign-in opens a blank popup, try 'Sign in with Email' instead.
+...
+Waiting up to 600 seconds for login to complete...
+====================================================================
+```
+
+Then, after you log in in Chrome:
+
+```text
+Login detected.
+Upload page ready (logged in).
+...
+```
+
+The tool now uploads the instrumental and fills the upload through the
+Structure screen. Do not click Save until it prints `READY FOR HUMAN REVIEW`
+and you have checked the Smule page yourself.
+
+#### If the login page looks blank or shows a Chrome warning
+
+1. **Wait a few seconds.** Smule's login screen is a JavaScript app and can take
+   several seconds to render on a slow connection. `stage` now waits for the
+   login screen text before prompting, but Chrome may still be painting the
+   page for a moment.
+2. **Make sure the `--no-sandbox` warning is gone.** On Windows the tool now
+   enables Chrome's sandbox by default, so Chrome should not show
+   `You are using an unsupported command-line flag: --no-sandbox`.
+   If you still see it, update your checkout and reinstall the editable package:
+   - PowerShell:
+     ```powershell
+     git pull
+     & 'C:\path\to\venv\Scripts\python.exe' -m pip install -e .
+     ```
+   - Command Prompt:
+     ```bat
+     git pull
+     "C:\path\to\venv\Scripts\python.exe" -m pip install -e .
+     ```
+   Then re-run `stage`. If you are on Linux/root and need to override the
+   setting, edit `job.json`:
+   ```json
+   "smule": {
+     "chromium_sandbox": true
+   }
+   ```
+   Use `false` only if Chrome cannot start with the sandbox in your environment.
+3. **Try email login.** If clicking **Sign in with Google**, **Log in with
+   Facebook**, or **Sign in with Apple** opens a blank popup or does nothing,
+   close the popup and choose **Sign in with Email** in the same Chrome window.
+   Enter your Smule email and password there; the session still saves to the
+   persistent profile.
+4. **Do not close the terminal.** Closing the terminal or Chrome cancels the
+   waiting `stage` process. Re-run `stage` and log in again; the profile is
+   reused, so you usually only need to log in once.
+5. **If the browser window is stuck or was opened by an earlier run**, close
+   that Chrome window and re-run `stage`. Only one process can use the
+   persistent profile at a time.
+
+#### If login times out or still fails
+
+- Check the terminal for `Timed out after ... waiting for Smule login`.
+- Increase the login wait:
+  ```bash
+  smule-auto stage --job jobs/my-song --login-timeout 1200
+  ```
+- Inspect `work/stage_error.png` and `work/stage_error.json` (saved when
+  staging fails). They show the page URL, visible text, and a screenshot.
+- To start with a clean Smule session, close Chrome and rename or remove the
+  profile directory, then run `stage` again and log in manually:
+  - PowerShell:
+    ```powershell
+    Rename-Item "$HOME\.smule-auto\chrome-profile" "chrome-profile.bak"
+    ```
+  - Command Prompt:
+    ```bat
+    ren "%USERPROFILE%\.smule-auto\chrome-profile" "chrome-profile.bak"
+    ```
+  Only do this if the profile is corrupted or you want to sign out; it
+  removes the saved Smule session.
+- `stage --headless` cannot perform first-time login. Run headed once, finish
+  login, then later headless runs can reuse the saved profile.
+- Never share your Smule password or the persistent profile directory with
+  anyone; the profile contains your session cookies.
+
+#### PowerShell and Command Prompt examples
+
+PowerShell:
+
+```powershell
+cd 'C:\path\to\smule-auto'
+& 'C:\path\to\venv\Scripts\python.exe' -m smule_auto stage --job 'D:\jobs\my-song'
+```
+
+Command Prompt:
+
+```bat
+cd /d "C:\path\to\smule-auto"
+"C:\path\to\venv\Scripts\python.exe" -m smule_auto stage --job "D:\jobs\my-song"
+```
+
+Once the package is installed, `smule-auto stage --job "D:\jobs\my-song"` also
+works identically in both shells after activating the virtual environment.
 
 ---
 
