@@ -87,6 +87,83 @@ channel to `chromium` in `job.json`:
 playwright install chromium
 ```
 
+### Windows: PowerShell and Command Prompt
+
+Both shells are supported. Once the package is installed with
+`pip install -e .`, the `smule-auto ...` commands are identical in PowerShell
+and Command Prompt. The differences are activating the virtual environment and
+invoking Python by path.
+
+**PowerShell**
+
+```powershell
+# From the repository root
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+# If script execution is blocked for this session only:
+# Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+pip install -e .
+smule-auto doctor
+```
+
+Without activating the environment:
+
+```powershell
+& '.\.venv\Scripts\python.exe' -m smule_auto doctor
+& '.\.venv\Scripts\python.exe' -m smule_auto review --job 'jobs\my-song' --embed-audio
+```
+
+**Command Prompt (`cmd.exe`)**
+
+```bat
+REM From the repository root
+python -m venv .venv
+.venv\Scripts\activate.bat
+
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+pip install -e .
+smule-auto doctor
+```
+
+Without activating the environment:
+
+```bat
+".venv\Scripts\python.exe" -m smule_auto doctor
+".venv\Scripts\python.exe" -m smule_auto review --job "jobs\my-song" --embed-audio
+```
+
+Key quoting differences:
+
+- **PowerShell:** use `&` before a quoted executable path; single quotes work
+  literally: `& 'C:\path with spaces\python.exe' -m smule_auto ...`
+- **Command Prompt:** do not use `&`; put the executable path in double quotes
+  directly: `"C:\path with spaces\python.exe" -m smule_auto ...`
+- **Command Prompt does not treat single quotes as quotes.** Use double quotes
+  around paths containing spaces.
+- For multi-line commands, PowerShell uses a backtick (`` ` ``) and Command
+  Prompt uses `^`; the simplest cross-shell approach is to keep each command on
+  one line or activate the venv and use the `smule-auto` entry point. The
+  multi-line examples elsewhere in this README use bash-style `\`; on Windows,
+  put those options on one line or use the appropriate shell continuation.
+
+Example using an absolute Python path and a job outside the repo:
+
+```powershell
+# PowerShell
+cd 'C:\path\to\smule-auto'
+& 'C:\path\to\venv\Scripts\python.exe' -m smule_auto review --job 'D:\jobs\my-song' --embed-audio
+```
+
+```bat
+REM Command Prompt
+cd /d "C:\path\to\smule-auto"
+"C:\path\to\venv\Scripts\python.exe" -m smule_auto review --job "D:\jobs\my-song" --embed-audio
+```
+
 ---
 
 ## Quick start: semi-automatic flow
