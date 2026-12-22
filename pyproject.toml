@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smule-auto"
+version = "0.1.0"
+description = "Semi-automated Smule karaoke arrangement preparation and upload staging (never clicks Save)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  {name = "smule-auto contributors"},
+]
+keywords = ["smule", "karaoke", "lyrics", "whisper", "playwright", "malay", "indonesian"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Sound/Audio :: Analysis",
+  "Topic :: Text Processing :: Linguistic",
+]
+dependencies = [
+  "numpy>=1.24",
+  "mutagen>=1.47",
+  "playwright>=1.40",
+  "faster-whisper>=1.0",
+]
+
+[project.scripts]
+smule-auto = "smule_auto.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["smule_auto*"]

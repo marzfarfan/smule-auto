@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "slug": "example-song",
+  "title": "Example Song",
+  "artist": "Example Artist",
+  "language": "ms",
+  "language_name": "Malay",
+  "genres": [
+    {
+      "id": 632,
+      "label": "Malay Pop"
+    }
+  ],
+  "tags": [
+    "malay",
+    "karaoke"
+  ],
+  "inputs": {
+    "instrumental": "inputs/instrumental.mp3",
+    "vocals": "inputs/vocals.wav",
+    "lyrics": "inputs/lyrics.txt",
+    "original": null,
+    "cover": "inputs/cover.jpg"
+  },
+  "options": {
+    "model": "medium",
+    "device": "cpu",
+    "compute_type": "int8",
+    "model_dir": null,
+    "prompt": null,
+    "max_line_chars": 40,
+    "p_min": 0.35,
+    "match_threshold": 0.66,
+    "min_gap": 0.5,
+    "conf_min": 0.75,
+    "min_hits": 2,
+    "auto_split": true,
+    "upload_bitrate_kbps": 160,
+    "max_upload_mb": 5.0,
+    "max_audio_duration_sec": 600.0,
+    "max_vocals_duration_sec": 600.0,
+    "group_size": 4,
+    "intro_min_start": 6.0,
+    "min_segment_duration": 1.0
+  },
+  "smule": {
+    "profile_dir": null,
+    "channel": "chrome",
+    "headless": false,
+    "login_timeout_sec": 600,
+    "save_timeout_sec": 900,
+    "language": null
+  }
+}

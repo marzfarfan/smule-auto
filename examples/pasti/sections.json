@@ -1,0 +1,115 @@
+{
+  "sections": [
+    {
+      "type": "Intro",
+      "label": "Intro",
+      "lines": [
+        0
+      ]
+    },
+    {
+      "type": "Verse",
+      "label": "Verse 1",
+      "lines": [
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    {
+      "type": "Verse",
+      "label": "Verse 2",
+      "lines": [
+        5,
+        6
+      ]
+    },
+    {
+      "type": "Chorus",
+      "label": "Chorus 1",
+      "lines": [
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ]
+    },
+    {
+      "type": "Verse",
+      "label": "Verse 3",
+      "lines": [
+        13,
+        14,
+        15,
+        16
+      ]
+    },
+    {
+      "type": "Verse",
+      "label": "Verse 4",
+      "lines": [
+        17,
+        18
+      ]
+    },
+    {
+      "type": "Chorus",
+      "label": "Chorus 2",
+      "lines": [
+        19,
+        20,
+        21,
+        22,
+        23,
+        24
+      ]
+    },
+    {
+      "type": "Bridge",
+      "label": "Bridge",
+      "lines": [
+        25,
+        26,
+        27,
+        28
+      ]
+    },
+    {
+      "type": "Chorus",
+      "label": "Chorus 3",
+      "lines": [
+        29,
+        30,
+        31,
+        32,
+        33,
+        34
+      ]
+    },
+    {
+      "type": "Chorus",
+      "label": "Chorus 4",
+      "lines": [
+        35,
+        36,
+        37,
+        38,
+        39,
+        40
+      ]
+    },
+    {
+      "type": "Chorus",
+      "label": "Chorus 5",
+      "lines": [
+        41,
+        42,
+        43,
+        44
+      ]
+    }
+  ]
+}

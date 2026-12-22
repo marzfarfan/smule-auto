@@ -1,0 +1,18 @@
+{
+  "splits": [
+    {
+      "line": 8,
+      "parts": [
+        "first half of the source line",
+        "second half of the source line"
+      ]
+    },
+    {
+      "text": "exact source line text repeated elsewhere",
+      "parts": [
+        "first part",
+        "remaining words"
+      ]
+    }
+  ]
+}

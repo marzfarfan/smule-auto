@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local jobs, generated media, and downloaded models
+jobs/
+models/
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.mp4
+
+# Smule browser profile / credentials
+.smule-auto/
+chrome-profile/
+smule_test_profile/
+*.cookies
+*.session
+.env
+
+# Logs and local review artifacts
+*.log
+work/
+stage_error.png
+stage_error.json
+review.html
+save_response.json
+verify.json
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
