@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import html
 import json
+import mimetypes
 import os
 import webbrowser
 from pathlib import Path
@@ -232,7 +234,13 @@ const DATA = __DATA__;
 """
 
 
-def generate_review(job: Job, log=info, *, open_browser: bool = False) -> Path:
+def generate_review(
+    job: Job,
+    log=info,
+    *,
+    open_browser: bool = False,
+    embed_audio: bool = False,
+) -> Path:
     work_dir = job.work_dir
     timing = read_json(work_dir / "timing.json")
     if not timing or not timing.get("lines"):
@@ -249,10 +257,19 @@ def generate_review(job: Job, log=info, *, open_browser: bool = False) -> Path:
         audio_path = work_dir / "instrumental_upload.mp3"
     audio_src = "instrumental_upload.mp3"
     if audio_path.exists():
-        try:
-            audio_src = os.path.relpath(audio_path, work_dir).replace("\\", "/")
-        except ValueError:
-            audio_src = audio_path.as_uri()
+        if embed_audio:
+            mime = mimetypes.guess_type(audio_path.name)[0] or "audio/mpeg"
+            encoded = base64.b64encode(audio_path.read_bytes()).decode("ascii")
+            audio_src = f"data:{mime};base64,{encoded}"
+            log(
+                f"Embedding {audio_path.stat().st_size / (1024 * 1024):.1f} MiB audio "
+                f"in review.html for sandboxed preview panes"
+            )
+        else:
+            try:
+                audio_src = os.path.relpath(audio_path, work_dir).replace("\\", "/")
+            except ValueError:
+                audio_src = audio_path.as_uri()
 
     counts = check.get("counts") or {}
     flag_count = int(counts.get("needs_review", sum(1 for l in lines if l.get("needs_review"))))

@@ -171,13 +171,18 @@ structure state is overwritten, it stops with an error and saves
 # Stop after review; do not open Smule
 smule-auto run --job jobs/my-song --offline --no-open
 
+# Self-contained review page for sandboxed HTML preview panes
+smule-auto run --job jobs/my-song --offline --embed-audio
+
 # Full flow: prep -> transcribe -> align -> structure -> review -> stage -> verify
 smule-auto run --job jobs/my-song
 ```
 
 `run` opens `review.html` before staging unless `--no-open` is passed. It then
-stages, waits for your manual Save, and verifies. Use individual commands when
-iterating on timing, splits, or sections so you do not repeat ASR.
+stages, waits for your manual Save, and verifies. `--embed-audio` embeds the
+instrumental in `review.html` so the audio player also works in preview panes
+that cannot load sibling files. Use individual commands when iterating on
+timing, splits, or sections so you do not repeat ASR.
 
 ---
 
@@ -332,12 +337,19 @@ Builds `work/structure.json` from `work/timing.json`.
 ```bash
 smule-auto review --job jobs/my-song
 smule-auto review --job jobs/my-song --open
+smule-auto review --job jobs/my-song --embed-audio
 ```
 
-Generates a self-contained local review page at `work/review.html` with the
-upload audio, line-by-line timing, confidence/flags, and structure chips. Use
-it to spot timing problems before staging. The Smule UI is still the final
-source of truth before Save.
+Generates a local review page at `work/review.html` with the upload audio,
+line-by-line timing, confidence/flags, and structure chips. Use it to spot
+timing problems before staging. The Smule UI is still the final source of truth
+before Save.
+
+By default the page links to the sibling `instrumental_upload.mp3`; that works
+when opened directly in Chrome or another browser, but sandboxed HTML preview
+panes may not resolve sibling files. Pass `--embed-audio` to embed the MP3 as a
+base64 data URI so `review.html` is fully self-contained (larger file, plays in
+preview panes too). `run` accepts the same `--embed-audio` flag.
 
 ### `stage`
 
@@ -698,6 +710,7 @@ Generated work files, media, local jobs, and browser profiles are ignored by
 | Save button not found/enabled | Review the Structure screen; ensure no generated segments remain and the page finished loading. The tool never clicks Save; fix and retry. |
 | `verify` reports optional warnings | Optional checks (public page fetch, missing audio size) do not fail `ok`; inspect `work/verify.json`. Required mismatches exit 1. |
 | `verify` redirects to login | Log in with a headed run, or run `verify` without `--headless`. |
+| Review audio will not play in an HTML preview pane | The default page links to sibling `instrumental_upload.mp3`, which sandboxed preview panes may not resolve. Run `review --embed-audio` (or `run --embed-audio`) to make `review.html` self-contained, or open `review.html` directly in Chrome. |
 | Need a traceback | Set `SMULE_AUTO_DEBUG=1` before running the command. |
 
 If staging fails after creating a partial Smule upload, the tool does not delete

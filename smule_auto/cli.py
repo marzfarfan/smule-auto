@@ -94,6 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
     # review
     p = sub.add_parser("review", parents=[job_parent], help="Generate work/review.html for timing/structure review")
     p.add_argument("--open", action="store_true", help="Open the review page in the default browser")
+    p.add_argument(
+        "--embed-audio",
+        action="store_true",
+        help="Embed the upload audio as a data URI (larger HTML, works in sandboxed preview panes)",
+    )
     # stage
     p = sub.add_parser("stage", parents=[job_parent], help="Fill Smule upload UI and wait for a human Save (never clicks Save)")
     p.add_argument("--headless", action="store_true", default=None, help="Run browser headless (requires existing logged-in profile)")
@@ -107,6 +112,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", parents=[job_parent], help="Run prep -> transcribe -> align -> structure -> review -> stage -> verify")
     p.add_argument("--offline", action="store_true", help="Stop after review; do not open Smule")
     p.add_argument("--no-open", action="store_true", help="Do not open review.html automatically")
+    p.add_argument(
+        "--embed-audio",
+        action="store_true",
+        help="Embed the upload audio in review.html for sandboxed preview panes",
+    )
     p.add_argument("--skip-verify", action="store_true", help="Skip verification after staging/save")
     p.add_argument("--headless", action="store_true", default=None, help="Run Smule browser headless")
     p.add_argument("--login-timeout", type=float, default=None, help="Override manual login timeout in seconds")
@@ -306,7 +316,12 @@ def _cmd_structure(args: argparse.Namespace) -> int:
 def _cmd_review(args: argparse.Namespace) -> int:
     from .review import generate_review
 
-    generate_review(load_job(args.job), info, open_browser=args.open)
+    generate_review(
+        load_job(args.job),
+        info,
+        open_browser=args.open,
+        embed_audio=args.embed_audio,
+    )
     return 0
 
 
@@ -355,7 +370,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     info("[4/7] structure")
     generate_structure(job, info)
     info("[5/7] review")
-    generate_review(job, info, open_browser=not args.no_open)
+    generate_review(
+        job,
+        info,
+        open_browser=not args.no_open,
+        embed_audio=args.embed_audio,
+    )
     if args.offline:
         info("Offline run stopped after review. Run stage when ready: smule-auto stage --job <job>")
         return 0

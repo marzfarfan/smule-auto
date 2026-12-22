@@ -124,6 +124,10 @@ class CliTests(unittest.TestCase):
         parsed = parser.parse_args(["run", "--job", "x", "--offline", "--no-open"])
         self.assertEqual(parsed.command, "run")
         self.assertTrue(parsed.offline)
+        parsed = parser.parse_args(["review", "--job", "x", "--embed-audio"])
+        self.assertTrue(parsed.embed_audio)
+        parsed = parser.parse_args(["run", "--job", "x", "--embed-audio"])
+        self.assertTrue(parsed.embed_audio)
 
     def test_init_and_duplicate_protection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -172,6 +176,13 @@ class CliTests(unittest.TestCase):
             self.assertIn("Verse", html)
             self.assertIn("Test Song", html)
             self.assertNotIn("__DATA__", html)
+            self.assertIn('src="instrumental_upload.mp3"', html)
+
+            code, out, err = run_cli(["review", "--job", str(job_dir), "--embed-audio"])
+            self.assertEqual(code, 0, err)
+            html = (job_dir / "work" / "review.html").read_text(encoding="utf-8")
+            self.assertIn("data:audio/mpeg;base64,YWJjZA==", html)
+            self.assertIn("Embedding", out)
 
     def test_stage_dry_run_rejects_long_line(self) -> None:
         with tempfile.TemporaryDirectory() as td:
