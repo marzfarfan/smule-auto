@@ -207,6 +207,7 @@ class SmuleStagingLogicTests(unittest.TestCase):
             ):
                 self.assertNotIn(forbidden, args)
             self.assertTrue(any("Normal Chrome login window closed" in line for line in logs))
+            self.assertTrue(any("gis_transform" in line for line in logs))
 
     def test_normal_chrome_login_times_out_with_guidance(self) -> None:
         class StuckProc:

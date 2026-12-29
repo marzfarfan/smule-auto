@@ -440,6 +440,8 @@ def login_with_normal_chrome(
     log("OPENING NORMAL CHROME FOR SMULE LOGIN")
     log("This window is not automated by Playwright, so Google sign-in should work.")
     log("Log in with Google, Facebook, Apple, or Sign in with Email.")
+    log("Google 400 at accounts.google.com/gis_transform? Sign in at https://accounts.google.com")
+    log("in a new tab of this window first, then retry Smule's Google button, or use email.")
     log("When you are logged in, CLOSE the Chrome window completely to continue.")
     log(f"Profile: {profile}")
     log(f"Waiting up to {int(timeout)} seconds for the normal Chrome window to close...")

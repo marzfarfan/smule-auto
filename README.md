@@ -602,6 +602,8 @@ No saved Smule login was found. Switching to a normal Chrome window for login...
 OPENING NORMAL CHROME FOR SMULE LOGIN
 This window is not automated by Playwright, so Google sign-in should work.
 Log in with Google, Facebook, Apple, or Sign in with Email.
+Google 400 at accounts.google.com/gis_transform? Sign in at https://accounts.google.com
+in a new tab of this window first, then retry Smule's Google button, or use email.
 When you are logged in, CLOSE the Chrome window completely to continue.
 Profile: C:\Users\you\.smule-auto\chrome-profile
 Waiting up to 600 seconds for the normal Chrome window to close...
@@ -649,17 +651,26 @@ after login succeeds.
    `smule-auto login --job <job>` or `stage` again. The login window should be
    a normal Chrome window whose title bar does not say it is being controlled
    by automated software.
-3. **If a social-login popup is blank or blocked,** allow popups for
+3. **If Google shows `Error 400` at `accounts.google.com/gis_transform`,**
+   Smule's Google Identity Services popup is failing because this dedicated
+   Chrome profile has no Google session yet. You have two options:
+   - **Google:** In the same normal Chrome window, open a new tab, go to
+     `https://accounts.google.com`, and sign in to Google there. Return to the
+     Smule tab, refresh, and click **Sign in with Google** again.
+   - **Email:** Close the error popup and choose **Sign in with Email**. Enter
+     your Smule email and password, or use **Forgot password** to set one if
+     the account was originally created with Google.
+4. **If a social-login popup is blank or blocked,** allow popups for
    `smule.com` in normal Chrome or choose **Sign in with Email** in the normal
    Chrome window. Enter your Smule email and password; the session saves to the
    same persistent profile.
-4. **Do not close the terminal while the normal Chrome login window is open.**
+5. **Do not close the terminal while the normal Chrome login window is open.**
    Closing the terminal cancels `stage`. Close only the Chrome window, after
    you finish logging in.
-5. **If the profile is locked or a stale Chrome window is open,** close every
+6. **If the profile is locked or a stale Chrome window is open,** close every
    Chrome window using the Smule profile and run `stage` again. Only one Chrome
    process can use the persistent profile at a time.
-6. **If Chrome is installed in a custom location,** set
+7. **If Chrome is installed in a custom location,** set
    `SMULE_AUTO_CHROME` to the full path of `chrome.exe` before running `login`
    or `stage`.
 
@@ -992,6 +1003,7 @@ Generated work files, media, local jobs, and browser profiles are ignored by
 | Normal Chrome login window does not open | Install Google Chrome or set `SMULE_AUTO_CHROME` to `chrome.exe`. Ensure no other Chrome process is using the same persistent profile. |
 | Staging Chrome shows `unsupported command-line flag: --no-sandbox` | Update to the latest version; Windows enables the staging sandbox by default, which removes the infobar. On Linux/root, set `smule.chromium_sandbox` explicitly in `job.json`. The normal Chrome login window never uses Playwright's flags. |
 | Normal Chrome login page looks blank | Wait a few seconds for Smule's JavaScript login screen to render. If a Google/Facebook/Apple popup is blocked or blank, allow popups for `smule.com` or choose **Sign in with Email**. |
+| Google popup shows `Error 400` at `accounts.google.com/gis_transform` | The dedicated Smule Chrome profile has no Google session. In the same normal Chrome window open a new tab, sign in at `https://accounts.google.com`, return to Smule, refresh, and retry Google. Or click the error popup's X and use **Sign in with Email** / **Forgot password**. |
 | `Could not find Smule's Redux store` | Smule may still be loading or changed its frontend. Wait, retry, and inspect `work/stage_error.png/json`. |
 | `Smule language ... was not found` | Set `smule.language` in `job.json` to an id/name printed in the error (the error lists available ids/examples). |
 | Genre lookup fails or wrong genre | Set the id explicitly: `--genre "Malay Pop=632"` or edit `job.json` `genres` to `{"id": 632, "label": "Malay Pop"}`. |
