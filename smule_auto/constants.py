@@ -23,6 +23,9 @@ MAX_TAG_LENGTH = 25
 MAX_TAG_CSV_LENGTH = 255
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 DEFAULT_GROUP_PARTS_LENGTH = 4
+# Smule's placeholder timestamp label for inserted rows (ADD_LINE and blank
+# section-gap rows before timing is assigned).
+NULL_HUMAN_TS = "--:--"
 
 SEGMENT_TYPES = [
     "Intro",

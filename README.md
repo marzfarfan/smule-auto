@@ -225,7 +225,9 @@ smule-auto verify --job jobs/my-song
 ### What happens during `stage`
 
 1. The staging browser (Playwright) opens with a persistent profile (default
-   `~/.smule-auto/chrome-profile`).
+   `~/.smule-auto/chrome-profile`). Any saved `smule.com` page zoom in the
+   profile is cleared before launch, so the window opens at 100% zoom with
+   normal scrollbars.
 2. If that profile has no logged-in Smule session, `stage` closes the staging
    browser and opens a **normal, non-automated Chrome window** using the same
    profile. Log in there with Google, Facebook, Apple, or email, then **close
@@ -236,6 +238,9 @@ smule-auto verify --job jobs/my-song
 3. It uploads **only** `work/instrumental_upload.mp3`.
 4. It fills title, artist, cover, language, genres, and tags.
 5. It injects the final lyric text, timestamps, and default duet/group parts.
+   One blank row is added between each consecutive `structure.json` section in
+   the Smule payload, with aligned placeholder timestamp/part entries so the
+   real lyric lines keep their exact timing and structure indices.
 6. It pre-seeds structure segments and opens the Structure screen. It verifies
    the custom segments and `Selected` statuses are retained and does not let
    Smule's asynchronous auto-segmentation overwrite them.
@@ -469,8 +474,14 @@ smule-auto stage --job jobs/my-song --headless   # only with an already logged-i
 ```
 
 - `--dry-run` validates all work files, limits, structure, cover, lyrics, and
-  prints a JSON summary without launching a browser. It may perform an online
-  genre lookup if a genre id is missing.
+  prints a JSON summary without launching a browser. The summary reports real
+  lyric `line_count`, `section_gap_count`, and total `smule_line_count`. It may
+  perform an online genre lookup if a genre id is missing.
+- Do not insert blank lines manually into `work/lyrics.txt`, `lyrics.final.txt`,
+  or `timing.json`; those files describe real lyric lines only. Section spacing
+  is generated automatically in the Smule lyrics payload from
+  `structure.json`, keeping blank rows, timestamps, and duet/group parts
+  index-aligned.
 - `--login-timeout` overrides `smule.login_timeout_sec`, including how long
   `stage` waits for you to close the normal Chrome login window.
 - `--save-timeout` overrides `smule.save_timeout_sec` (how long the tool waits
@@ -493,7 +504,8 @@ your local payload:
 - title, artist, language id, genres, tags
 - cover URL present
 - audio size (optional if Smule omits the size field)
-- lyric count, text, timestamps, duration
+- lyric row count (including blank section-gap rows), text, timestamps,
+  duration
 - segment count, types, bounds, climax flags
 
 It also performs an optional public-page fetch check. Optional checks are
@@ -1002,6 +1014,7 @@ Generated work files, media, local jobs, and browser profiles are ignored by
 | Google shows `Couldn't sign you in` / `This browser or app may not be secure` | Log in only in the normal Chrome window opened by `login` or `stage`, not in the Playwright staging window. Update to the latest checkout if you still see the old in-browser waiting flow. Fallback: **Sign in with Email**. |
 | Normal Chrome login window does not open | Install Google Chrome or set `SMULE_AUTO_CHROME` to `chrome.exe`. Ensure no other Chrome process is using the same persistent profile. |
 | Staging Chrome shows `unsupported command-line flag: --no-sandbox` | Update to the latest version; Windows enables the staging sandbox by default, which removes the infobar. On Linux/root, set `smule.chromium_sandbox` explicitly in `job.json`. The normal Chrome login window never uses Playwright's flags. |
+| Staging Chrome looks tiny or has no vertical scrollbar | The tool now clears saved `smule.com` zoom from the persistent profile so the browser opens at 100% and shows normal scrollbars. If you change zoom manually in the staging browser, press `Ctrl+0` to return to 100%, then re-run `stage`. A page that fits the window has no scrollbar until its content is taller than the viewport. |
 | Normal Chrome login page looks blank | Wait a few seconds for Smule's JavaScript login screen to render. If a Google/Facebook/Apple popup is blocked or blank, allow popups for `smule.com` or choose **Sign in with Email**. |
 | Google popup shows `Error 400` at `accounts.google.com/gis_transform` | The dedicated Smule Chrome profile has no Google session. In the same normal Chrome window open a new tab, sign in at `https://accounts.google.com`, return to Smule, refresh, and retry Google. Or click the error popup's X and use **Sign in with Email** / **Forgot password**. |
 | `Could not find Smule's Redux store` | Smule may still be loading or changed its frontend. Wait, retry, and inspect `work/stage_error.png/json`. |

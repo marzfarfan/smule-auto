@@ -32,6 +32,7 @@ from .constants import (
     MAX_TAG_CSV_LENGTH,
     MAX_TAG_LENGTH,
     MAX_TITLE_LENGTH,
+    NULL_HUMAN_TS,
     SAVE_PATH,
     SMULE_BASE,
     STRUCTURE_PATH,
@@ -414,6 +415,51 @@ def find_normal_chrome() -> str | None:
     return None
 
 
+def _reset_smule_zoom(profile: Path) -> bool:
+    """Clear saved smule.com host zoom so staged pages open at 100%.
+
+    A zoomed-out persistent profile makes Smule render tiny and can make longer
+    pages fit without a vertical scrollbar. Only Smule's saved zoom entries are
+    removed; other sites and all other Chrome preferences are left untouched.
+    """
+    prefs_path = profile / "Default" / "Preferences"
+    if not prefs_path.is_file():
+        return False
+    try:
+        prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(prefs, dict):
+        return False
+    partition = prefs.get("partition")
+    per_host_map = partition.get("per_host_zoom_levels") if isinstance(partition, dict) else None
+    hosts = per_host_map.get("x") if isinstance(per_host_map, dict) else None
+    if not isinstance(hosts, dict):
+        return False
+    removed = False
+    for host in list(hosts):
+        name = str(host).lower()
+        if name == "smule.com" or name.endswith(".smule.com"):
+            hosts.pop(host, None)
+            removed = True
+    if not removed:
+        return False
+    tmp_path = prefs_path.with_name(prefs_path.name + ".smule-auto.tmp")
+    try:
+        tmp_path.write_text(
+            json.dumps(prefs, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, prefs_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+    return True
+
+
 def login_with_normal_chrome(
     job: Job,
     log=info,
@@ -436,6 +482,7 @@ def login_with_normal_chrome(
             "Install Google Chrome or set SMULE_AUTO_CHROME to chrome.exe, then retry."
         )
     profile = _profile_dir(job)
+    _reset_smule_zoom(profile)
     timeout = float(
         timeout_sec
         if timeout_sec is not None
@@ -489,6 +536,7 @@ def browser_context(job: Job, *, headless: bool | None = None) -> Iterator[Any]:
         ) from exc
 
     profile = _profile_dir(job)
+    _reset_smule_zoom(profile)
     channel = str(job.smule_opt("channel", "chrome") or "chrome")
     headless_value = bool(job.smule_opt("headless", False) if headless is None else headless)
 
@@ -865,7 +913,16 @@ def inject_lyrics(page: Any, payload: dict[str, Any], log=info) -> None:
             "Smule lyric state did not accept the injected text/timestamps "
             f"(text lines={lyric_state.get('textLines')}, timestamps={lyric_state.get('timestamps')}, expected={expected})."
         )
-    log(f"Lyrics filled: {expected} lines with timestamps, duet/group parts initialized.")
+    text_lines = str(payload.get("text") or "").split("\n")
+    gap_count = sum(1 for line in text_lines if not line)
+    if gap_count:
+        real_count = expected - gap_count
+        log(
+            f"Lyrics filled: {expected} rows ({real_count} lyrics + {gap_count} section gaps) "
+            "with timestamps, duet/group parts initialized."
+        )
+    else:
+        log(f"Lyrics filled: {expected} lines with timestamps, duet/group parts initialized.")
     _navigate_step(page, TIMING_PATH, "TIMING", log)
     log("Timing screen ready.")
 
@@ -1170,6 +1227,102 @@ def _find_cover(job: Job, metadata: dict[str, Any]) -> Path:
     )
 
 
+def build_smule_lyrics(
+    lines: list[dict[str, Any]],
+    segments: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build Smule lyric rows with one blank gap row between sections.
+
+    Smule indexes text lines, timestamps, duet parts, and group parts by the
+    same row number. Section-gap rows therefore get placeholder timing and null
+    parts so every real line keeps its original timestamp and part alignment.
+    Smule's timing UI ignores blank rows and its upload serializer copies the
+    previous real line's timestamp onto interior blank rows.
+    """
+    spacer_after: set[int] = set()
+    nonempty_segments = [
+        seg for seg in segments if isinstance(seg, dict) and seg.get("lines")
+    ]
+    for seg in nonempty_segments[:-1]:
+        last_line = max(int(x) for x in (seg.get("lines") or []))
+        if 0 <= last_line < len(lines) - 1:
+            spacer_after.add(last_line)
+
+    texts: list[str] = []
+    timestamps: list[dict[str, Any]] = []
+    duet_parts: list[list[Any]] = []
+    group_parts: list[list[Any]] = []
+    spacer_indices: list[int] = []
+    real_line_to_row: list[int] = []
+
+    for index, line in enumerate(lines):
+        raw_ts = float(line["ts"])
+        real_line_to_row.append(len(texts))
+        texts.append(str(line["text"]))
+        timestamps.append({"ts": round(raw_ts, 2), "humanTs": human_ts(raw_ts)})
+        duet_parts.append([None, None])
+        group_parts.append([None, None, None, None])
+
+        if index in spacer_after:
+            spacer_indices.append(len(texts))
+            texts.append("")
+            timestamps.append({"ts": None, "humanTs": NULL_HUMAN_TS})
+            duet_parts.append([None, None])
+            group_parts.append([None, None, None, None])
+
+    return {
+        "text": "\n".join(texts),
+        "text_lines": texts,
+        "timestamps": timestamps,
+        "duetParts": duet_parts,
+        "groupParts": group_parts,
+        "spacer_indices": spacer_indices,
+        "real_line_to_row": real_line_to_row,
+    }
+
+
+def expected_saved_lyric_lines(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the lyric rows Smule's serializer should save for this payload.
+
+    Mirrors Smule's getArrangementForUpload trimming: leading/consecutive/trailing
+    blank rows are dropped, and each surviving interior blank row inherits the
+    previous real line's timestamp.
+    """
+    texts = str(payload.get("text") or "").split("\n")
+    stamps = payload.get("timestamps") or []
+    # First filter: keep a row if it has text or the raw previous row has text.
+    # This drops leading and consecutive blank rows.
+    candidates: list[tuple[int, str]] = [
+        (i, text)
+        for i, text in enumerate(texts)
+        if text or (i > 0 and texts[i - 1])
+    ]
+    # Second filter: drop a blank row at the first or last position.
+    filtered = [
+        (i, text)
+        for j, (i, text) in enumerate(candidates)
+        if text or (j != 0 and j != len(candidates) - 1)
+    ]
+
+    rows: list[dict[str, Any]] = []
+    previous_ts: float | None = None
+    for i, text in filtered:
+        if text:
+            stamp = stamps[i] if i < len(stamps) and isinstance(stamps[i], dict) else {}
+            raw_ts = stamp.get("ts")
+            if raw_ts is None:
+                raise SmuleAutoError(f"Lyric row {i + 1} is missing its timestamp in the payload.")
+            previous_ts = float(raw_ts)
+            rows.append({"text": text, "ts": previous_ts})
+        else:
+            if previous_ts is None:
+                raise SmuleAutoError(
+                    f"Blank lyric row {i + 1} has no preceding real timestamp in the payload."
+                )
+            rows.append({"text": "", "ts": previous_ts})
+    return rows
+
+
 def prepare_stage_payload(job: Job, log=info) -> dict[str, Any]:
     """Validate work files and build the exact payload injected into Smule."""
     work_dir = job.work_dir
@@ -1292,12 +1445,7 @@ def prepare_stage_payload(job: Job, log=info) -> dict[str, Any]:
     tags = _resolve_tags(job)
     language, language_name = _resolve_language(job)
 
-    timestamps = [
-        {"ts": round(float(line["ts"]), 2), "humanTs": human_ts(float(line["ts"]))}
-        for line in lines
-    ]
-    duet_parts = [[None, None] for _ in lines]
-    group_parts = [[None, None, None, None] for _ in lines]
+    lyric_rows = build_smule_lyrics(lines, segments)
     group_part_names = [None, None, None, None]
 
     payload: dict[str, Any] = {
@@ -1309,10 +1457,10 @@ def prepare_stage_payload(job: Job, log=info) -> dict[str, Any]:
         "tags": tags,
         "coverDataUrl": cover_url,
         "duration": round(duration, 3),
-        "text": "\n".join(str(line["text"]) for line in lines),
-        "timestamps": timestamps,
-        "duetParts": duet_parts,
-        "groupParts": group_parts,
+        "text": lyric_rows["text"],
+        "timestamps": lyric_rows["timestamps"],
+        "duetParts": lyric_rows["duetParts"],
+        "groupParts": lyric_rows["groupParts"],
         "groupPartNames": group_part_names,
         "segments": smule_segments,
         # Non-payload metadata used locally:
@@ -1322,6 +1470,10 @@ def prepare_stage_payload(job: Job, log=info) -> dict[str, Any]:
         "_cover_size": cover_path.stat().st_size,
         "_duration": round(duration, 2),
         "_line_count": len(lines),
+        "_section_gap_count": len(lyric_rows["spacer_indices"]),
+        "_smule_line_count": len(lyric_rows["text_lines"]),
+        "_spacer_indices": list(lyric_rows["spacer_indices"]),
+        "_real_line_to_row": list(lyric_rows["real_line_to_row"]),
         "_segment_count": len(smule_segments),
         "_max_line_len": max(smule_len(str(l["text"])) for l in lines),
     }
@@ -1348,6 +1500,11 @@ def payload_summary(payload: dict[str, Any]) -> dict[str, Any]:
         },
         "duration": payload["_duration"],
         "line_count": payload["_line_count"],
+        "section_gap_count": int(payload.get("_section_gap_count") or 0),
+        "smule_line_count": int(
+            payload.get("_smule_line_count")
+            or len(str(payload.get("text") or "").split("\n"))
+        ),
         "segment_count": payload["_segment_count"],
         "max_line_length": payload["_max_line_len"],
     }
@@ -1465,9 +1622,16 @@ def stage_upload(
         f"  title={summary['title']!r} artist={summary['artist']!r} language={summary['language']!r} "
         f"genres={summary['genres']} tags={summary['tags']}"
     )
+    lyrics_label = f"{summary['line_count']} lines"
+    gap_count = int(summary.get("section_gap_count") or 0)
+    if gap_count:
+        lyrics_label += (
+            f" (+{gap_count} section gaps; "
+            f"{summary.get('smule_line_count', summary['line_count'] + gap_count)} Smule rows)"
+        )
     log(
         f"  audio={summary['upload']['size_mib']} MiB ({summary['duration']:.2f}s), "
-        f"cover={summary['cover']['path']}, lyrics={summary['line_count']} lines, "
+        f"cover={summary['cover']['path']}, lyrics={lyrics_label}, "
         f"segments={summary['segment_count']}, max line={summary['max_line_length']} chars"
     )
 
@@ -1692,25 +1856,43 @@ def verify_arrangement(job: Job, log=info, *, headless: bool | None = None) -> d
         add_check("audio_size", ok, f"saved={saved_audio_size} expected={expected['upload']['size']}")
 
     saved_lines = lyrics.get("lines") or []
+    expected_saved_rows = expected_saved_lyric_lines(payload)
+    expected_row_count = len(expected_saved_rows)
+    gap_count = int(expected.get("section_gap_count") or 0)
+    count_detail = f"saved={len(saved_lines)} expected={expected_row_count}"
+    if gap_count:
+        count_detail += f" ({expected['line_count']} lyrics + {gap_count} section gaps)"
     add_check(
         "lyrics_count",
-        len(saved_lines) == expected["line_count"],
-        f"saved={len(saved_lines)} expected={expected['line_count']}",
+        len(saved_lines) == expected_row_count,
+        count_detail,
     )
     line_mismatches: list[str] = []
-    for i, (got, want) in enumerate(zip(saved_lines, payload["timestamps"])):
+    for i, (got, want) in enumerate(zip(saved_lines, expected_saved_rows)):
         got_text = str(got.get("text") or "")
-        want_text = str(payload["text"].split("\n")[i]) if i < len(payload["text"].split("\n")) else ""
-        got_ts = float(got.get("ts") if got.get("ts") is not None else -1.0)
+        want_text = str(want["text"])
+        try:
+            got_ts = float(got.get("ts") if got.get("ts") is not None else -1.0)
+        except (TypeError, ValueError):
+            got_ts = -1.0
         want_ts = float(want["ts"])
+        row_label = "section-gap row" if not want_text else "line"
         if got_text != want_text:
-            line_mismatches.append(f"line {i + 1} text: saved={got_text!r} expected={want_text!r}")
+            line_mismatches.append(
+                f"row {i + 1} ({row_label}) text: saved={got_text!r} expected={want_text!r}"
+            )
         elif abs(got_ts - want_ts) > 0.02:
-            line_mismatches.append(f"line {i + 1} ts: saved={got_ts:.2f} expected={want_ts:.2f}")
+            line_mismatches.append(
+                f"row {i + 1} ({row_label}) ts: saved={got_ts:.2f} expected={want_ts:.2f}"
+            )
     add_check(
         "lyrics_lines",
-        len(saved_lines) == expected["line_count"] and not line_mismatches,
-        "all text/timestamps match" if not line_mismatches else "; ".join(line_mismatches[:5]),
+        len(saved_lines) == expected_row_count and not line_mismatches,
+        (
+            "all text/timestamps match, including blank section-gap rows"
+            if not line_mismatches and gap_count
+            else ("all text/timestamps match" if not line_mismatches else "; ".join(line_mismatches[:5]))
+        ),
     )
 
     saved_duration = lyrics.get("duration")

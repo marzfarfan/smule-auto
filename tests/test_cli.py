@@ -200,6 +200,41 @@ class CliTests(unittest.TestCase):
             self.assertIn("data:audio/mpeg;base64,YWJjZA==", html)
             self.assertIn("Embedding", out)
 
+    def test_stage_dry_run_summary_includes_section_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job_dir = make_fake_job(td)
+            structure = json.loads((job_dir / "work" / "structure.json").read_text(encoding="utf-8"))
+            structure["segments"] = [
+                {
+                    "id": 0,
+                    "type": "Verse",
+                    "label": "Verse",
+                    "start": 0.0,
+                    "end": 4.0,
+                    "lines": [0],
+                    "climax": False,
+                    "tags": [],
+                },
+                {
+                    "id": 1,
+                    "type": "Chorus",
+                    "label": "Chorus",
+                    "start": 4.0,
+                    "end": 10.0,
+                    "lines": [1],
+                    "climax": False,
+                    "tags": [],
+                },
+            ]
+            write_json(job_dir / "work" / "structure.json", structure)
+            code, out, err = run_cli(["stage", "--job", str(job_dir), "--dry-run"])
+            self.assertEqual(code, 0, err)
+            summary = json.loads(out[out.index("{") :])
+            self.assertEqual(summary["line_count"], 2)
+            self.assertEqual(summary["section_gap_count"], 1)
+            self.assertEqual(summary["smule_line_count"], 3)
+            self.assertEqual(summary["segment_count"], 2)
+
     def test_stage_dry_run_rejects_long_line(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             job_dir = make_fake_job(td)

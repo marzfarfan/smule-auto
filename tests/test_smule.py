@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,15 +9,18 @@ from typing import Any
 from unittest import mock
 
 from smule_auto.config import Job
-from smule_auto.constants import STRUCTURE_PATH, UPLOAD_URL
+from smule_auto.constants import NULL_HUMAN_TS, STRUCTURE_PATH, UPLOAD_URL
 from smule_auto.smule import (
     DETAILS_JS,
     HELPERS_JS,
     STRUCTURE_JS,
     LoginRequiredError,
     _chromium_sandbox_enabled,
+    _reset_smule_zoom,
     _resolve_language,
+    build_smule_lyrics,
     ensure_upload_page,
+    expected_saved_lyric_lines,
     inject_structure,
     login_with_normal_chrome,
     stage_upload,
@@ -404,6 +408,158 @@ class SmuleStagingLogicTests(unittest.TestCase):
             },
         )
         self.assertEqual(_resolve_language(job_name), ("ms", "Bahasa Melayu"))
+
+    def test_build_smule_lyrics_inserts_one_blank_row_between_sections(self) -> None:
+        lines = [
+            {"i": 0, "ts": 1.0, "text": "line one"},
+            {"i": 1, "ts": 2.25, "text": "line two"},
+            {"i": 2, "ts": 3.5, "text": "line three"},
+            {"i": 3, "ts": 4.75, "text": "line four"},
+            {"i": 4, "ts": 6.0, "text": "line five"},
+        ]
+        segments = [
+            {"id": 0, "lines": [0, 1]},
+            {"id": 1, "lines": [2]},
+            {"id": 2, "lines": [3, 4]},
+        ]
+
+        built = build_smule_lyrics(lines, segments)
+
+        self.assertEqual(
+            built["text_lines"],
+            ["line one", "line two", "", "line three", "", "line four", "line five"],
+        )
+        self.assertEqual(built["text"], "line one\nline two\n\nline three\n\nline four\nline five")
+        self.assertEqual(built["spacer_indices"], [2, 4])
+        self.assertEqual(built["real_line_to_row"], [0, 1, 3, 5, 6])
+        self.assertEqual(len(built["timestamps"]), 7)
+        self.assertEqual(len(built["duetParts"]), 7)
+        self.assertEqual(len(built["groupParts"]), 7)
+
+        # Real lines keep their exact timestamps and null initialized parts.
+        for real_index, row_index in enumerate(built["real_line_to_row"]):
+            line = lines[real_index]
+            self.assertEqual(built["text_lines"][row_index], line["text"])
+            self.assertEqual(built["timestamps"][row_index]["ts"], round(float(line["ts"]), 2))
+            self.assertEqual(built["duetParts"][row_index], [None, None])
+            self.assertEqual(built["groupParts"][row_index], [None, None, None, None])
+
+        # Spacer rows use Smule's ADD_LINE placeholder timestamp and null parts.
+        for spacer_index in built["spacer_indices"]:
+            self.assertEqual(built["text_lines"][spacer_index], "")
+            self.assertEqual(
+                built["timestamps"][spacer_index],
+                {"ts": None, "humanTs": NULL_HUMAN_TS},
+            )
+            self.assertEqual(built["duetParts"][spacer_index], [None, None])
+            self.assertEqual(built["groupParts"][spacer_index], [None, None, None, None])
+
+        # No leading/trailing blanks or consecutive blanks.
+        self.assertTrue(built["text_lines"][0])
+        self.assertTrue(built["text_lines"][-1])
+        self.assertFalse(
+            any(a == "" and b == "" for a, b in zip(built["text_lines"], built["text_lines"][1:]))
+        )
+
+    def test_build_smule_lyrics_no_gaps_for_single_section(self) -> None:
+        lines = [
+            {"i": 0, "ts": 1.0, "text": "one"},
+            {"i": 1, "ts": 2.0, "text": "two"},
+        ]
+        built = build_smule_lyrics(lines, [{"id": 0, "lines": [0, 1]}])
+        self.assertEqual(built["text_lines"], ["one", "two"])
+        self.assertEqual(built["spacer_indices"], [])
+        self.assertEqual(built["timestamps"][0], {"ts": 1.0, "humanTs": "00:01"})
+        self.assertEqual(built["timestamps"][1], {"ts": 2.0, "humanTs": "00:02"})
+
+    def test_expected_saved_lyric_lines_copy_previous_timestamp_to_gap_rows(self) -> None:
+        lines = [
+            {"i": 0, "ts": 1.0, "text": "one"},
+            {"i": 1, "ts": 2.0, "text": "two"},
+            {"i": 2, "ts": 3.0, "text": "three"},
+        ]
+        segments = [
+            {"id": 0, "lines": [0]},
+            {"id": 1, "lines": [1]},
+            {"id": 2, "lines": [2]},
+        ]
+        built = build_smule_lyrics(lines, segments)
+        payload = {"text": built["text"], "timestamps": built["timestamps"]}
+
+        rows = expected_saved_lyric_lines(payload)
+
+        self.assertEqual(
+            rows,
+            [
+                {"text": "one", "ts": 1.0},
+                {"text": "", "ts": 1.0},
+                {"text": "two", "ts": 2.0},
+                {"text": "", "ts": 2.0},
+                {"text": "three", "ts": 3.0},
+            ],
+        )
+
+    def test_expected_saved_lyric_lines_drops_outer_extra_blanks_like_smule(self) -> None:
+        payload = {
+            "text": "\nfirst\n\n\nsecond\n\n",
+            "timestamps": [
+                {"ts": None, "humanTs": NULL_HUMAN_TS},
+                {"ts": 1.0, "humanTs": "00:01"},
+                {"ts": None, "humanTs": NULL_HUMAN_TS},
+                {"ts": None, "humanTs": NULL_HUMAN_TS},
+                {"ts": 2.0, "humanTs": "00:02"},
+                {"ts": None, "humanTs": NULL_HUMAN_TS},
+            ],
+        }
+        self.assertEqual(
+            expected_saved_lyric_lines(payload),
+            [
+                {"text": "first", "ts": 1.0},
+                {"text": "", "ts": 1.0},
+                {"text": "second", "ts": 2.0},
+            ],
+        )
+
+    def test_reset_smule_zoom_only_removes_smule_host_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / "profile"
+            prefs_path = profile / "Default" / "Preferences"
+            prefs_path.parent.mkdir(parents=True)
+            original = {
+                "partition": {
+                    "per_host_zoom_levels": {
+                        "x": {
+                            "www.smule.com": {"zoom_level": -6.0},
+                            "smule.com": {"zoom_level": -1.0},
+                            "example.com": {"zoom_level": 1.5},
+                            "notsmule.com": {"zoom_level": 0.5},
+                        }
+                    }
+                },
+                "browser": {"keep": True},
+            }
+            prefs_path.write_text(json.dumps(original), encoding="utf-8")
+
+            self.assertTrue(_reset_smule_zoom(profile))
+
+            updated = json.loads(prefs_path.read_text(encoding="utf-8"))
+            hosts = updated["partition"]["per_host_zoom_levels"]["x"]
+            self.assertEqual(hosts["example.com"], {"zoom_level": 1.5})
+            self.assertEqual(hosts["notsmule.com"], {"zoom_level": 0.5})
+            self.assertNotIn("www.smule.com", hosts)
+            self.assertNotIn("smule.com", hosts)
+            self.assertEqual(updated["browser"], {"keep": True})
+            # No temporary file is left behind.
+            self.assertFalse((prefs_path.parent / "Preferences.smule-auto.tmp").exists())
+
+    def test_reset_smule_zoom_handles_missing_and_malformed_preferences(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / "profile"
+            self.assertFalse(_reset_smule_zoom(profile))
+            prefs_path = profile / "Default" / "Preferences"
+            prefs_path.parent.mkdir(parents=True)
+            prefs_path.write_text("{not valid json", encoding="utf-8")
+            self.assertFalse(_reset_smule_zoom(profile))
 
 
 if __name__ == "__main__":
