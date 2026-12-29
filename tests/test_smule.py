@@ -10,6 +10,7 @@ from unittest import mock
 from smule_auto.config import Job
 from smule_auto.constants import STRUCTURE_PATH, UPLOAD_URL
 from smule_auto.smule import (
+    DETAILS_JS,
     HELPERS_JS,
     STRUCTURE_JS,
     LoginRequiredError,
@@ -224,6 +225,13 @@ class SmuleStagingLogicTests(unittest.TestCase):
         # The late Generated response must have been waited out, then replaced.
         self.assertTrue(page.structure["haveGeneratedSegments"])
         self.assert_custom_segments(page, segments)
+
+    def test_js_helpers_support_nested_upload_song_page_state(self) -> None:
+        self.assertIn("UPLOAD_SONG_PAGE", HELPERS_JS)
+        self.assertIn("uploadState()", HELPERS_JS)
+        self.assertIn("isAudioUploaded", HELPERS_JS)
+        self.assertIn("a.uploadState()", DETAILS_JS)
+        self.assertNotIn("a.getState()", DETAILS_JS)
 
     def test_upload_audio_accepts_localized_details_route_without_audio_data(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -124,6 +124,17 @@ HELPERS_JS = r"""
       if (!s) throw new Error('Redux store not found');
       return s.getState();
     },
+    uploadState() {
+      const root = this.getState() || {};
+      const nested = root.UPLOAD_SONG_PAGE;
+      const sliceKeys = ['main', 'song', 'upload', 'lyrics', 'structure', 'edit'];
+      function hasUploadSlices(obj) {
+        return !!obj && typeof obj === 'object' && sliceKeys.some(function (k) { return obj[k] !== undefined; });
+      }
+      if (hasUploadSlices(nested)) return nested;
+      if (hasUploadSlices(root)) return root;
+      return nested && typeof nested === 'object' ? nested : root;
+    },
     dispatch(action) {
       const s = this.getStore();
       if (!s) throw new Error('Redux store not found');
@@ -138,7 +149,7 @@ HELPERS_JS = r"""
       return step;
     },
     snapshot() {
-      const st = this.getState();
+      const st = this.uploadState();
       const song = st.song || {};
       const arr = song.arrangement || {};
       const lyrics = st.lyrics || {};
@@ -150,6 +161,8 @@ HELPERS_JS = r"""
         stateKeys: Object.keys(st),
         upload: {
           currentStep: upload.currentStep || null,
+          isAudioUploaded: !!upload.isAudioUploaded,
+          isAudioUploading: !!upload.isAudioUploading,
           audioUploadError: upload.audioUploadError || null,
           coverUploadError: upload.coverUploadError || null,
           invalidTitle: upload.invalidTitle || null,
@@ -190,6 +203,7 @@ HELPERS_JS = r"""
         },
         main: {
           languageListCount: ((st.main && st.main.languageList) || []).length,
+          isConfigLoaded: !!(st.main && st.main.isConfigLoaded),
         },
       };
     },
@@ -217,7 +231,7 @@ HELPERS_JS = r"""
 DETAILS_JS = r"""
 (payload) => {
   const a = window.__smuleAuto;
-  const st = a.getState();
+  const st = a.uploadState();
   const langs = (st.main && st.main.languageList) || [];
   const norm = (x) => String(x == null ? '' : x).trim().toLowerCase();
   const want = norm(payload.language);
@@ -244,7 +258,7 @@ DETAILS_JS = r"""
   d({ type: 'UPLOAD_SONG/SONG/SET_LANGUAGE', payload: { language: match } });
   d({ type: 'UPLOAD_SONG/SONG/SET_GENRES', payload: { genres: payload.genres } });
   d({ type: 'UPLOAD_SONG/SONG/SET_TAGS', payload: { tags: payload.tags } });
-  const cur = a.getState();
+  const cur = a.uploadState();
   const curDur = cur.song && cur.song.duration;
   if (!(typeof curDur === 'number' && isFinite(curDur) && curDur > 0)) {
     d({ type: 'UPLOAD_SONG/SONG/SET_DURATION', payload: { duration: payload.duration } });
@@ -571,7 +585,9 @@ def _is_logged_in(page: Any) -> bool:
                     if (sc && sc.main && sc.main.songResourceUrl) return true;
                     const a = window.__smuleAuto;
                     if (a) {
-                      const st = a.getState();
+                      const root = a.getState();
+                      if (root && root.login && root.login.loginState && root.login.loginState.isLoggedIn) return true;
+                      const st = a.uploadState ? a.uploadState() : root;
                       if (st && st.upload && st.main) return true;
                     }
                   } catch (e) {}
@@ -699,9 +715,12 @@ def upload_audio(page: Any, upload_path: Path, log=info) -> None:
         if err:
             raise SmuleAutoError(f"Smule reported an audio upload error: {err}")
         snap_path = str(snap.get("path") or "")
-        current_step = str((snap.get("upload") or {}).get("currentStep") or "")
+        upload_state = snap.get("upload") or {}
+        current_step = str(upload_state.get("currentStep") or "")
         if _path_matches(snap_path, DETAILS_PATH) or current_step == "DETAILS":
             log("Audio upload completed; Smule advanced to the Details screen.")
+            break
+        if upload_state.get("isAudioUploaded"):
             break
         if (snap.get("song") or {}).get("hasAudioData"):
             break
