@@ -99,6 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Embed the upload audio as a data URI (larger HTML, works in sandboxed preview panes)",
     )
+    # login
+    p = sub.add_parser(
+        "login",
+        parents=[job_parent],
+        help="Open a normal Chrome window to log in to Smule, then close it to save the session",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for the normal Chrome window to close (default: smule.login_timeout_sec)",
+    )
     # stage
     p = sub.add_parser("stage", parents=[job_parent], help="Fill Smule upload UI and wait for a human Save (never clicks Save)")
     p.add_argument("--headless", action="store_true", default=None, help="Run browser headless (requires existing logged-in profile)")
@@ -325,6 +337,13 @@ def _cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_login(args: argparse.Namespace) -> int:
+    from .smule import login_with_normal_chrome
+
+    login_with_normal_chrome(load_job(args.job), info, timeout_sec=args.timeout)
+    return 0
+
+
 def _cmd_stage(args: argparse.Namespace) -> int:
     from .smule import stage_upload
 
@@ -407,6 +426,7 @@ _COMMANDS = {
     "split": _cmd_split,
     "structure": _cmd_structure,
     "review": _cmd_review,
+    "login": _cmd_login,
     "stage": _cmd_stage,
     "verify": _cmd_verify,
     "run": _cmd_run,

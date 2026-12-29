@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from smule_auto.cli import build_parser, main
 from smule_auto.util import write_json
@@ -112,6 +113,7 @@ class CliTests(unittest.TestCase):
             "split",
             "structure",
             "review",
+            "login",
             "stage",
             "verify",
             "run",
@@ -128,6 +130,20 @@ class CliTests(unittest.TestCase):
         self.assertTrue(parsed.embed_audio)
         parsed = parser.parse_args(["run", "--job", "x", "--embed-audio"])
         self.assertTrue(parsed.embed_audio)
+        parsed = parser.parse_args(["login", "--job", "x", "--timeout", "30"])
+        self.assertEqual(parsed.command, "login")
+        self.assertEqual(parsed.timeout, 30.0)
+
+    def test_login_command_calls_normal_chrome(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job_dir = make_fake_job(td)
+            with mock.patch("smule_auto.smule.login_with_normal_chrome") as normal_login:
+                code, _out, err = run_cli(["login", "--job", str(job_dir), "--timeout", "42"])
+            self.assertEqual(code, 0, err)
+            normal_login.assert_called_once()
+            args, kwargs = normal_login.call_args
+            self.assertEqual(args[0].dir, job_dir.resolve())
+            self.assertEqual(kwargs["timeout_sec"], 42.0)
 
     def test_init_and_duplicate_protection(self) -> None:
         with tempfile.TemporaryDirectory() as td:

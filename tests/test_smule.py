@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 import copy
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from smule_auto.config import Job
-from smule_auto.constants import STRUCTURE_PATH
+from smule_auto.constants import STRUCTURE_PATH, UPLOAD_URL
 from smule_auto.smule import (
     HELPERS_JS,
     STRUCTURE_JS,
+    LoginRequiredError,
     _chromium_sandbox_enabled,
     _resolve_language,
     ensure_upload_page,
     inject_structure,
+    login_with_normal_chrome,
+    stage_upload,
 )
 from smule_auto.util import SmuleAutoError
 
@@ -158,6 +163,126 @@ class SmuleStagingLogicTests(unittest.TestCase):
             ensure_upload_page(page, job, log=noop_log, headless=True)
         self.assertIn("headless", str(ctx.exception))
         self.assertIn("not logged in", str(ctx.exception))
+
+    def test_non_headless_without_login_requires_normal_chrome(self) -> None:
+        page = FakeLoginPage()
+        job = Job(dir=Path("."), data={})
+        with self.assertRaises(LoginRequiredError):
+            ensure_upload_page(page, job, log=noop_log, headless=False)
+
+    def test_normal_chrome_login_uses_clean_flags_and_waits(self) -> None:
+        class FakeProc:
+            def __init__(self) -> None:
+                self.polls = [None, None, 0]
+
+            def poll(self) -> int | None:
+                return self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            job_dir = Path(td) / "job"
+            job_dir.mkdir()
+            profile = (Path(td) / "profile").resolve()
+            job = Job(dir=job_dir, data={"smule": {"profile_dir": str(profile)}})
+            logs: list[str] = []
+            exe = str(Path(td) / "chrome.exe")
+            with (
+                mock.patch("smule_auto.smule.find_normal_chrome", return_value=exe),
+                mock.patch("smule_auto.smule.subprocess.Popen", return_value=FakeProc()) as popen,
+                mock.patch("smule_auto.smule.time.sleep", return_value=None),
+            ):
+                login_with_normal_chrome(job, logs.append, timeout_sec=30)
+            self.assertTrue(profile.is_dir())
+            args = popen.call_args.args[0]
+            self.assertEqual(args[0], exe)
+            self.assertIn(f"--user-data-dir={profile}", args)
+            self.assertIn("--new-window", args)
+            self.assertIn("--disable-background-mode", args)
+            self.assertEqual(args[-1], UPLOAD_URL)
+            for forbidden in (
+                "--no-sandbox",
+                "--headless",
+                "--enable-automation",
+                "--remote-debugging-port",
+                "--remote-debugging-pipe",
+            ):
+                self.assertNotIn(forbidden, args)
+            self.assertTrue(any("Normal Chrome login window closed" in line for line in logs))
+
+    def test_normal_chrome_login_times_out_with_guidance(self) -> None:
+        class StuckProc:
+            def poll(self) -> None:
+                return None
+
+        job = Job(dir=Path("."), data={})
+        with (
+            mock.patch("smule_auto.smule.find_normal_chrome", return_value="chrome.exe"),
+            mock.patch("smule_auto.smule.subprocess.Popen", return_value=StuckProc()),
+            mock.patch("smule_auto.smule.time.time", side_effect=[0.0, 10.0]),
+            mock.patch("smule_auto.smule.time.sleep", return_value=None),
+        ):
+            with self.assertRaises(SmuleAutoError) as ctx:
+                login_with_normal_chrome(job, noop_log, timeout_sec=5)
+        self.assertIn("Timed out after 5s", str(ctx.exception))
+        self.assertIn("normal Chrome login window", str(ctx.exception))
+
+    def test_normal_chrome_login_reports_missing_chrome(self) -> None:
+        job = Job(dir=Path("."), data={})
+        with mock.patch("smule_auto.smule.find_normal_chrome", return_value=None):
+            with self.assertRaises(SmuleAutoError) as ctx:
+                login_with_normal_chrome(job, noop_log, timeout_sec=5)
+        self.assertIn("Chrome was not found", str(ctx.exception))
+
+    def test_stage_upload_switches_to_normal_chrome_and_retries(self) -> None:
+        class FakeContext:
+            def __enter__(self) -> object:
+                return object()
+
+            def __exit__(self, *_exc: object) -> bool:
+                return False
+
+        job = Job(dir=Path("."), data={})
+        payload = {"_upload_path": "upload.mp3", "segments": []}
+        summary = {
+            "title": "T",
+            "artist": "A",
+            "language": "en",
+            "genres": [],
+            "tags": [],
+            "upload": {"size_mib": 0.1},
+            "cover": {"path": "cover.jpg"},
+            "duration": 1.0,
+            "line_count": 1,
+            "segment_count": 0,
+            "max_line_length": 5,
+        }
+        ensure_calls = 0
+
+        def fake_ensure(*_args: Any, **_kwargs: Any) -> None:
+            nonlocal ensure_calls
+            ensure_calls += 1
+            if ensure_calls == 1:
+                raise LoginRequiredError("not logged in")
+
+        save_info = {"web_url": "https://www.smule.com/song/x/1_2/arrangement"}
+        with (
+            mock.patch("smule_auto.smule.prepare_stage_payload", return_value=payload),
+            mock.patch("smule_auto.smule.payload_summary", return_value=summary),
+            mock.patch("smule_auto.smule.browser_context", return_value=FakeContext()),
+            mock.patch("smule_auto.smule._new_page", return_value=object()),
+            mock.patch("smule_auto.smule.ensure_upload_page", side_effect=fake_ensure),
+            mock.patch("smule_auto.smule.upload_audio") as upload,
+            mock.patch("smule_auto.smule.apply_details"),
+            mock.patch("smule_auto.smule.inject_lyrics"),
+            mock.patch("smule_auto.smule.inject_structure"),
+            mock.patch("smule_auto.smule._wait_for_save", return_value=save_info),
+            mock.patch("smule_auto.smule.login_with_normal_chrome") as normal_login,
+        ):
+            result = stage_upload(job, noop_log)
+
+        self.assertEqual(result, save_info)
+        self.assertEqual(ensure_calls, 2)
+        upload.assert_called_once()
+        normal_login.assert_called_once_with(job, noop_log, timeout_sec=None)
 
     def test_chromium_sandbox_defaults_on_windows(self) -> None:
         job = Job(dir=Path("."), data={})

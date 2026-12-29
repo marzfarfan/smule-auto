@@ -43,6 +43,7 @@ behavior, especially:
 - timing overrides, forced splits, and section validation
 - CLI validation and dry-run behavior
 - fake-page staging logic (pre-seed order, late generation, headless login)
+- normal-Chrome login flow (Chrome launch flags, close/timeout handling, stage retry)
 
 Live staging/verification cannot run in CI because it needs a real Smule
 session. If you test it manually, use a throwaway job and do not attach account

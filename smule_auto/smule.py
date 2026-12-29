@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
 import urllib.parse
 import urllib.request
@@ -364,6 +366,103 @@ def _chromium_sandbox_enabled(job: Job, *, platform_name: str | None = None) -> 
     return bool(value)
 
 
+class LoginRequiredError(SmuleAutoError):
+    """Raised when the persistent Smule profile has no logged-in session."""
+
+
+def _profile_dir(job: Job) -> Path:
+    profile = Path(str(job.smule_opt("profile_dir") or default_profile_dir())).expanduser().resolve()
+    ensure_dir(profile)
+    return profile
+
+
+def find_normal_chrome() -> str | None:
+    """Find a real Google Chrome executable for a non-automated login window."""
+
+    env_path = os.environ.get("SMULE_AUTO_CHROME")
+    if env_path and Path(env_path).exists():
+        return env_path
+    for name in ("chrome", "chrome.exe", "google-chrome", "google-chrome-stable"):
+        path = shutil.which(name)
+        if path:
+            return path
+    candidates = [
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/bin/google-chrome-stable"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return None
+
+
+def login_with_normal_chrome(
+    job: Job,
+    log=info,
+    *,
+    timeout_sec: float | None = None,
+) -> None:
+    """Open Smule in an ordinary Chrome window and wait for the user to close it.
+
+    Google rejects its OAuth flow inside Playwright/automation windows with
+    "This browser or app may not be secure". A normal Chrome launch with the
+    same persistent ``--user-data-dir`` lets the user sign in with Google,
+    Facebook, Apple, or Email; closing that window saves the cookies for the
+    Playwright staging run that follows.
+    """
+
+    exe = find_normal_chrome()
+    if not exe:
+        raise SmuleAutoError(
+            "A normal Google Chrome window is needed for Smule login, but Chrome was not found. "
+            "Install Google Chrome or set SMULE_AUTO_CHROME to chrome.exe, then retry."
+        )
+    profile = _profile_dir(job)
+    timeout = float(
+        timeout_sec
+        if timeout_sec is not None
+        else job.smule_opt("login_timeout_sec", 600)
+    )
+    args = [
+        exe,
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-mode",
+        "--new-window",
+        UPLOAD_URL,
+    ]
+    log("=" * 72)
+    log("OPENING NORMAL CHROME FOR SMULE LOGIN")
+    log("This window is not automated by Playwright, so Google sign-in should work.")
+    log("Log in with Google, Facebook, Apple, or Sign in with Email.")
+    log("When you are logged in, CLOSE the Chrome window completely to continue.")
+    log(f"Profile: {profile}")
+    log(f"Waiting up to {int(timeout)} seconds for the normal Chrome window to close...")
+    log("=" * 72)
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError as exc:
+        raise SmuleAutoError(f"Could not start normal Chrome ({exe}): {exc}") from exc
+    except Exception as exc:
+        raise SmuleAutoError(f"Could not start normal Chrome ({exe}): {exc}") from exc
+
+    deadline = time.time() + timeout
+    while proc.poll() is None:
+        if time.time() >= deadline:
+            raise SmuleAutoError(
+                f"Timed out after {int(timeout)}s waiting for the normal Chrome login window to close. "
+                "Finish logging in, close that Chrome window, then run stage again "
+                "(or run: smule-auto login --job <job>)."
+            )
+        time.sleep(0.5)
+    log("Normal Chrome login window closed. Reusing the saved profile with Playwright...")
+
+
 @contextmanager
 def browser_context(job: Job, *, headless: bool | None = None) -> Iterator[Any]:
     try:
@@ -373,8 +472,7 @@ def browser_context(job: Job, *, headless: bool | None = None) -> Iterator[Any]:
             "Playwright is not installed. Install dependencies with: pip install -r requirements.txt"
         ) from exc
 
-    profile = Path(str(job.smule_opt("profile_dir") or default_profile_dir())).expanduser().resolve()
-    ensure_dir(profile)
+    profile = _profile_dir(job)
     channel = str(job.smule_opt("channel", "chrome") or "chrome")
     headless_value = bool(job.smule_opt("headless", False) if headless is None else headless)
 
@@ -524,54 +622,12 @@ def ensure_upload_page(
             raise SmuleAutoError(
                 "Smule session is not logged in, and the browser is headless. "
                 "Run once with a headed browser (omit --headless and keep smule.headless=false), "
-                "log in manually in the opened Chrome window, then retry."
+                "or run 'smule-auto login --job <job>' to log in with normal Chrome, then retry."
             )
-        timeout = float(login_timeout_sec if login_timeout_sec is not None else job.smule_opt("login_timeout_sec", 600))
-        # Wait for the login screen to actually render before prompting. The
-        # page can take several seconds on a slow connection; prompting too
-        # early makes the newly opened window look blank/broken.
-        log("Waiting for Smule's login screen to finish rendering...")
-        try:
-            page.wait_for_function(
-                """() => {
-                  const t = (document.body && document.body.innerText) || '';
-                  return /sign up or log in|sign in with|log in with/i.test(t);
-                }""",
-                timeout=30000,
-            )
-        except Exception:
-            pass
-        log("=" * 68)
-        log("MANUAL LOGIN REQUIRED")
-        log("A Chrome window is open on Smule. Log in to your Smule account there.")
-        log("If Google/Facebook/Apple sign-in opens a blank popup, try 'Sign in with Email' instead.")
-        log(f"Your session will be saved in the persistent profile: {job.smule_opt('profile_dir') or default_profile_dir()}")
-        log(f"Waiting up to {int(timeout)} seconds for login to complete...")
-        log("=" * 68)
-        deadline = time.time() + timeout
-        logged_in = False
-        while time.time() < deadline:
-            if _is_logged_in(page):
-                logged_in = True
-                break
-            try:
-                page.wait_for_timeout(2000)
-            except Exception as exc:
-                raise SmuleAutoError(f"Browser closed during login: {exc}") from exc
-        if not logged_in:
-            raise SmuleAutoError(
-                f"Timed out after {int(timeout)}s waiting for Smule login. "
-                "Re-run stage in a headed browser and finish logging in."
-            )
-        log("Login detected.")
-        try:
-            if not str(page.evaluate("() => window.location.pathname")).startswith("/s/upload"):
-                page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(2000)
-        except Exception:
-            pass
-        _install_helpers(page)
-        _wait_for_store(page, timeout=30.0)
+        raise LoginRequiredError(
+            "Smule session is not logged in. Opening a normal Chrome window for manual login "
+            "so Google/social sign-in works."
+        )
 
     try:
         page.wait_for_selector("input[type=file]", state="attached", timeout=60000)
@@ -1375,31 +1431,53 @@ def stage_upload(
         f"segments={summary['segment_count']}, max line={summary['max_line_length']} chars"
     )
 
-    page = None
+    effective_headless = bool(job.smule_opt("headless", False) if headless is None else headless)
+    save_info: dict[str, Any] | None = None
     try:
-        with browser_context(job, headless=headless) as ctx:
-            page = _new_page(ctx)
-            try:
-                ensure_upload_page(
-                    page,
-                    job,
-                    log,
-                    login_timeout_sec=login_timeout_sec,
-                    headless=headless,
+        for attempt in range(2):
+            login_required = False
+            with browser_context(job, headless=headless) as ctx:
+                page = _new_page(ctx)
+                try:
+                    ensure_upload_page(
+                        page,
+                        job,
+                        log,
+                        login_timeout_sec=login_timeout_sec,
+                        headless=headless,
+                    )
+                    upload_audio(page, Path(payload["_upload_path"]), log)
+                    apply_details(page, payload, log)
+                    inject_lyrics(page, payload, log)
+                    inject_structure(page, payload["segments"], log)
+                    save_info = _wait_for_save(page, job, log, timeout_sec=save_timeout_sec)
+                except LoginRequiredError:
+                    login_required = True
+                except Exception:
+                    _capture_failure(page, job, log)
+                    raise
+            if not login_required:
+                break
+            if effective_headless:
+                raise SmuleAutoError(
+                    "Smule session is not logged in, and the browser is headless. "
+                    "Run once with a headed browser or 'smule-auto login --job <job>', then retry."
                 )
-                upload_audio(page, Path(payload["_upload_path"]), log)
-                apply_details(page, payload, log)
-                inject_lyrics(page, payload, log)
-                inject_structure(page, payload["segments"], log)
-                save_info = _wait_for_save(page, job, log, timeout_sec=save_timeout_sec)
-            except Exception:
-                _capture_failure(page, job, log)
-                raise
+            if attempt == 0:
+                log("No saved Smule login was found. Switching to a normal Chrome window for login...")
+                login_with_normal_chrome(job, log, timeout_sec=login_timeout_sec)
+                continue
+            raise SmuleAutoError(
+                "Still not logged in after the normal Chrome login window closed. "
+                "Run 'smule-auto login --job <job>', log in with Google/Email, close that Chrome window, "
+                "then run stage again."
+            )
     except SmuleAutoError:
         raise
     except Exception as exc:
         raise SmuleAutoError(f"Staging failed: {exc}") from exc
 
+    assert save_info is not None
     log("")
     log("Done staging. The human Save was captured; browser closed.")
     if save_info.get("web_url"):

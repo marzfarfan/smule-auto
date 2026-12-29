@@ -29,7 +29,7 @@ and is configurable for other languages where Whisper and Smule support them.
 
 - Python **3.10+**
 - **ffmpeg** and **ffprobe** on `PATH`
-- Google Chrome (default Playwright channel `chrome`) or Chromium
+- Google Chrome (used for the normal login window and the default Playwright channel; Chromium can be used for staging after login)
 - Python packages from `requirements.txt`:
   - `numpy`
   - `mutagen`
@@ -38,8 +38,9 @@ and is configurable for other languages where Whisper and Smule support them.
 - Internet access on the first `transcribe` run to download the Whisper model
   (default `medium`, CPU `int8`).
 - A Smule account and a browser session. No Smule credentials are stored by
-  this tool; login happens manually in Chrome and the session lives in a
-  persistent browser profile.
+  this tool; login happens manually in an ordinary (non-automated) Chrome
+  window and the session lives in a persistent browser profile. That lets
+  Google, Facebook, Apple, and email sign-in all work.
 
 Install ffmpeg if needed:
 
@@ -207,25 +208,31 @@ smule-auto review --job jobs/my-song --open
 # 7. Validate the staging payload without opening a browser
 smule-auto stage --job jobs/my-song --dry-run
 
-# 8. Open Smule in Chrome, log in if needed, fill everything, stop at Structure
+# 8. Optional: log in once in an ordinary Chrome window and close it.
+#    If skipped, stage opens this window automatically when needed.
+smule-auto login --job jobs/my-song
+
+# 9. Fill everything in Smule, stop at Structure, and wait for your Save
 smule-auto stage --job jobs/my-song
 
 #    >>> Review the open Chrome window. When satisfied, click Save in Smule. <<<
 #    The tool waits for POST /s/upload/arr/save and then closes the browser.
 
-# 9. Verify the saved arrangement against the server
+# 10. Verify the saved arrangement against the server
 smule-auto verify --job jobs/my-song
 ```
 
 ### What happens during `stage`
 
-1. Chrome opens with a persistent profile (default
+1. The staging browser (Playwright) opens with a persistent profile (default
    `~/.smule-auto/chrome-profile`).
-2. If you are not logged in, `stage` waits for Smule's login screen to finish
-   rendering, then prints a manual-login prompt and waits (`login_timeout_sec`,
-   default 600 seconds). Log in to Smule in that Chrome window. You should see
-   `Login detected.` and `Upload page ready (logged in).` before the upload
-   starts. The session is reused on later runs.
+2. If that profile has no logged-in Smule session, `stage` closes the staging
+   browser and opens a **normal, non-automated Chrome window** using the same
+   profile. Log in there with Google, Facebook, Apple, or email, then **close
+   that normal Chrome window**. `stage` relaunches the staging browser, sees
+   `Upload page ready (logged in).`, and continues. The login window wait uses
+   `login_timeout_sec` (default 600 seconds), and the session is reused on
+   later runs.
 3. It uploads **only** `work/instrumental_upload.mp3`.
 4. It fills title, artist, cover, language, genres, and tags.
 5. It injects the final lyric text, timestamps, and default duet/group parts.
@@ -430,6 +437,28 @@ panes may not resolve sibling files. Pass `--embed-audio` to embed the MP3 as a
 base64 data URI so `review.html` is fully self-contained (larger file, plays in
 preview panes too). `run` accepts the same `--embed-audio` flag.
 
+### `login`
+
+```bash
+smule-auto login --job jobs/my-song
+smule-auto login --job jobs/my-song --timeout 1200
+```
+
+Opens an ordinary, non-automated Chrome window with the job's persistent
+profile at Smule's upload page. Log in with Google, Facebook, Apple, or
+**Sign in with Email**, then close that Chrome window completely. The cookies
+are saved in the profile and the next `stage` or `verify` reuses them.
+
+- You normally do not need to run this command: `stage` opens the same normal
+  Chrome login window automatically when it finds no saved session.
+- `--timeout` overrides `smule.login_timeout_sec` (default 600 seconds). If the
+  window is still open at the deadline, finish logging in, close it, and run
+  `stage` again.
+- This command requires Google Chrome (or `SMULE_AUTO_CHROME` pointing to
+  `chrome.exe`). It launches Chrome directly, without Playwright automation
+  flags, so Google no longer rejects sign-in with *"This browser or app may not
+  be secure."*
+
 ### `stage`
 
 ```bash
@@ -442,11 +471,13 @@ smule-auto stage --job jobs/my-song --headless   # only with an already logged-i
 - `--dry-run` validates all work files, limits, structure, cover, lyrics, and
   prints a JSON summary without launching a browser. It may perform an online
   genre lookup if a genre id is missing.
-- `--login-timeout` overrides `smule.login_timeout_sec`.
+- `--login-timeout` overrides `smule.login_timeout_sec`, including how long
+  `stage` waits for you to close the normal Chrome login window.
 - `--save-timeout` overrides `smule.save_timeout_sec` (how long the tool waits
   for the human to click Save; default 900 seconds).
-- `--headless` launches Chrome headless. A headless run fails immediately if the
-  persistent profile is not logged in; run headed once to log in.
+- `--headless` launches the staging browser headless. A headless run fails
+  immediately if the persistent profile is not logged in; run `stage` headed
+  once, or run `smule-auto login`, to log in first.
 
 ### `verify`
 
@@ -494,9 +525,12 @@ reported as warnings and do not fail verification. Results are written to
    splits. Fix locally and re-run `split`/`structure`/`review`.
 8. **Run `stage --dry-run`.** This catches payload problems before touching
    Smule.
-9. **Run `stage` (headed).**
-   - First run only: log in manually in the opened Chrome window. Wait for
-     `Login detected.` / `Upload page ready`.
+9. **Run `stage` (headed).** Optionally run `smule-auto login --job <job>`
+   first.
+   - First run only: if there is no saved Smule session, `stage` opens a normal
+     Chrome window. Log in with Google, Facebook, Apple, or email, then close
+     that window. `stage` relaunches its browser and prints
+     `Upload page ready (logged in).`
    - The tool uploads the instrumental and fills the details, lyrics, timing,
      and structure.
    - When it prints `READY FOR HUMAN REVIEW`, inspect the open Chrome window:
@@ -513,60 +547,94 @@ reported as warnings and do not fail verification. Results are written to
 
 ### First-time login and session reuse
 
-`stage` and `verify` use a persistent Chrome profile:
+`login`, `stage`, and `verify` use the same persistent Chrome profile:
 
 - Default: `~/.smule-auto/chrome-profile`
+  (on Windows, `C:\Users\<you>\.smule-auto\chrome-profile`)
 - Override with `--profile-dir <dir>` at `init`, `smule.profile_dir` in
   `job.json`, or environment variable `SMULE_AUTO_PROFILE_DIR`
-- Browser channel: `smule.channel` (`chrome` by default)
-- Chrome sandbox: enabled by default on Windows (`smule.chromium_sandbox`
-  defaults to `null`, which means auto: `true` on Windows, `false` on
-  POSIX/root-container setups). This avoids Playwright's `--no-sandbox` flag
-  and Chrome's "unsupported command-line flag" infobar. Set
-  `"chromium_sandbox": true` or `false` in `job.json` under `smule` to force it.
+- Staging browser channel: `smule.channel` (`chrome` by default)
+- Chrome sandbox for staging: enabled by default on Windows
+  (`smule.chromium_sandbox` defaults to `null`, which means auto: `true` on
+  Windows, `false` on POSIX/root-container setups). This avoids Playwright's
+  `--no-sandbox` flag and Chrome's "unsupported command-line flag" infobar in
+  the staging browser. Set `"chromium_sandbox": true` or `false` in `job.json`
+  under `smule` to force it.
 
 Protect this profile directory: it contains your Smule session. Do not commit
 it or share it. No passwords are stored in `job.json` or work files.
 
+#### Why login uses a normal Chrome window
+
+Google rejects OAuth sign-in started inside Playwright/automation browsers with:
+
+```text
+Couldn't sign you in
+This browser or app may not be secure.
+```
+
+Smule's **Sign in with Google** option therefore does not work reliably in the
+browser Playwright launches for staging. The pipeline handles login in two
+separate steps:
+
+1. The staging browser (Playwright) checks the persistent profile. If it is
+   already logged in, staging continues immediately.
+2. If it is not logged in, `stage` closes the staging browser and launches
+   **ordinary Google Chrome** with the same `--user-data-dir` profile. This
+   window has no Playwright automation flags or connection, so Google,
+   Facebook, Apple, and email sign-in all work normally.
+
+The normal Chrome window is opened with `--user-data-dir=<profile>`,
+`--new-window`, and Smule's upload URL. It does not use `--no-sandbox`,
+`--headless`, `--enable-automation`, or remote debugging. You can run that step
+by itself with `smule-auto login --job <job>` before running `stage`.
+
 #### What a successful login looks like
 
-Run `stage` headed (omit `--headless`) and keep the terminal and Chrome window
-open while logging in. The terminal should print, in order:
+Run `stage` headed (omit `--headless`) and keep the terminal and normal Chrome
+window open while logging in. You may briefly see the automated staging window
+open first; it closes automatically and then the normal Chrome window opens:
 
 ```text
 Opening https://www.smule.com/s/upload ...
-Waiting for Smule's login screen to finish rendering...
-====================================================================
-MANUAL LOGIN REQUIRED
-A Chrome window is open on Smule. Log in to your Smule account there.
-If Google/Facebook/Apple sign-in opens a blank popup, try 'Sign in with Email' instead.
-...
-Waiting up to 600 seconds for login to complete...
-====================================================================
+No saved Smule login was found. Switching to a normal Chrome window for login...
+========================================================================
+OPENING NORMAL CHROME FOR SMULE LOGIN
+This window is not automated by Playwright, so Google sign-in should work.
+Log in with Google, Facebook, Apple, or Sign in with Email.
+When you are logged in, CLOSE the Chrome window completely to continue.
+Profile: C:\Users\you\.smule-auto\chrome-profile
+Waiting up to 600 seconds for the normal Chrome window to close...
+========================================================================
 ```
 
-Then, after you log in in Chrome:
+Log in in that normal Chrome window, wait until Smule shows you as logged in,
+then **close the Chrome window completely**. The terminal continues:
 
 ```text
-Login detected.
+Normal Chrome login window closed. Reusing the saved profile with Playwright...
+Opening https://www.smule.com/s/upload ...
 Upload page ready (logged in).
-...
 ```
 
-The tool now uploads the instrumental and fills the upload through the
+`stage` then uploads the instrumental and fills the upload through the
 Structure screen. Do not click Save until it prints `READY FOR HUMAN REVIEW`
 and you have checked the Smule page yourself.
 
-#### If the login page looks blank or shows a Chrome warning
+Note: closing the normal Chrome window before you finish logging in is
+detected. `stage` relaunches its browser, still finds no session, and exits
+with `Still not logged in after the normal Chrome login window closed.` Run
+`stage` again (or `smule-auto login --job <job>` first) and close Chrome only
+after login succeeds.
 
-1. **Wait a few seconds.** Smule's login screen is a JavaScript app and can take
-   several seconds to render on a slow connection. `stage` now waits for the
-   login screen text before prompting, but Chrome may still be painting the
-   page for a moment.
-2. **Make sure the `--no-sandbox` warning is gone.** On Windows the tool now
-   enables Chrome's sandbox by default, so Chrome should not show
-   `You are using an unsupported command-line flag: --no-sandbox`.
-   If you still see it, update your checkout and reinstall the editable package:
+#### If the login window looks blank or sign-in fails
+
+1. **Wait a few seconds.** Smule's login screen is a JavaScript app and can
+   take several seconds to render on a slow connection. The normal Chrome
+   window is a real Chrome window, so it does not show the Playwright infobar.
+2. **If Google still says "This browser or app may not be secure",** you are
+   probably still on an older checkout that logs in inside the Playwright
+   window, or a stale automated Chrome window is open. Update and reinstall:
    - PowerShell:
      ```powershell
      git pull
@@ -577,37 +645,43 @@ and you have checked the Smule page yourself.
      git pull
      "C:\path\to\venv\Scripts\python.exe" -m pip install -e .
      ```
-   Then re-run `stage`. If you are on Linux/root and need to override the
-   setting, edit `job.json`:
-   ```json
-   "smule": {
-     "chromium_sandbox": true
-   }
-   ```
-   Use `false` only if Chrome cannot start with the sandbox in your environment.
-3. **Try email login.** If clicking **Sign in with Google**, **Log in with
-   Facebook**, or **Sign in with Apple** opens a blank popup or does nothing,
-   close the popup and choose **Sign in with Email** in the same Chrome window.
-   Enter your Smule email and password there; the session still saves to the
-   persistent profile.
-4. **Do not close the terminal.** Closing the terminal or Chrome cancels the
-   waiting `stage` process. Re-run `stage` and log in again; the profile is
-   reused, so you usually only need to log in once.
-5. **If the browser window is stuck or was opened by an earlier run**, close
-   that Chrome window and re-run `stage`. Only one process can use the
-   persistent profile at a time.
+   Close any leftover Smule/automation Chrome windows, then run
+   `smule-auto login --job <job>` or `stage` again. The login window should be
+   a normal Chrome window whose title bar does not say it is being controlled
+   by automated software.
+3. **If a social-login popup is blank or blocked,** allow popups for
+   `smule.com` in normal Chrome or choose **Sign in with Email** in the normal
+   Chrome window. Enter your Smule email and password; the session saves to the
+   same persistent profile.
+4. **Do not close the terminal while the normal Chrome login window is open.**
+   Closing the terminal cancels `stage`. Close only the Chrome window, after
+   you finish logging in.
+5. **If the profile is locked or a stale Chrome window is open,** close every
+   Chrome window using the Smule profile and run `stage` again. Only one Chrome
+   process can use the persistent profile at a time.
+6. **If Chrome is installed in a custom location,** set
+   `SMULE_AUTO_CHROME` to the full path of `chrome.exe` before running `login`
+   or `stage`.
 
 #### If login times out or still fails
 
-- Check the terminal for `Timed out after ... waiting for Smule login`.
+- Check the terminal for
+  `Timed out after ... waiting for the normal Chrome login window to close`.
 - Increase the login wait:
   ```bash
+  smule-auto login --job jobs/my-song --timeout 1200
+  # or
   smule-auto stage --job jobs/my-song --login-timeout 1200
   ```
-- Inspect `work/stage_error.png` and `work/stage_error.json` (saved when
-  staging fails). They show the page URL, visible text, and a screenshot.
-- To start with a clean Smule session, close Chrome and rename or remove the
-  profile directory, then run `stage` again and log in manually:
+  If the deadline passes, the normal Chrome window stays open; finish logging
+  in, close it, then run `stage` again.
+- `work/stage_error.png` and `work/stage_error.json` are saved when a staging
+  page error occurs after login; they are not created when the normal Chrome
+  login window merely times out. They show the page URL, visible text, and a
+  screenshot.
+- To start with a clean Smule session, close normal Chrome and rename or remove
+  the profile directory, then run `smule-auto login` or `stage` again and log in
+  in the normal Chrome window:
   - PowerShell:
     ```powershell
     Rename-Item "$HOME\.smule-auto\chrome-profile" "chrome-profile.bak"
@@ -618,8 +692,9 @@ and you have checked the Smule page yourself.
     ```
   Only do this if the profile is corrupted or you want to sign out; it
   removes the saved Smule session.
-- `stage --headless` cannot perform first-time login. Run headed once, finish
-  login, then later headless runs can reuse the saved profile.
+- `stage --headless` and `verify --headless` cannot perform first-time login.
+  Run `smule-auto login --job <job>` (or headed `stage`) once, then later
+  headless runs can reuse the saved profile.
 - Never share your Smule password or the persistent profile directory with
   anyone; the profile contains your session cookies.
 
@@ -629,6 +704,7 @@ PowerShell:
 
 ```powershell
 cd 'C:\path\to\smule-auto'
+& 'C:\path\to\venv\Scripts\python.exe' -m smule_auto login --job 'D:\jobs\my-song'
 & 'C:\path\to\venv\Scripts\python.exe' -m smule_auto stage --job 'D:\jobs\my-song'
 ```
 
@@ -636,11 +712,26 @@ Command Prompt:
 
 ```bat
 cd /d "C:\path\to\smule-auto"
+"C:\path\to\venv\Scripts\python.exe" -m smule_auto login --job "D:\jobs\my-song"
 "C:\path\to\venv\Scripts\python.exe" -m smule_auto stage --job "D:\jobs\my-song"
 ```
 
-Once the package is installed, `smule-auto stage --job "D:\jobs\my-song"` also
-works identically in both shells after activating the virtual environment.
+Once the package is installed, `smule-auto login --job "D:\jobs\my-song"` and
+`smule-auto stage --job "D:\jobs\my-song"` also work identically in both shells
+after activating the virtual environment.
+
+If you ever see a Chrome `--no-sandbox` warning during staging (not in the
+normal login window), update to the latest version as above. On Linux/root you
+can override the staging sandbox setting in `job.json`:
+
+```json
+"smule": {
+  "chromium_sandbox": true
+}
+```
+
+Use `false` only if the staging browser cannot start with the sandbox in your
+environment.
 
 ---
 
@@ -895,9 +986,12 @@ Generated work files, media, local jobs, and browser profiles are ignored by
 | --- | --- |
 | `doctor` fails on ffmpeg/ffprobe | Install ffmpeg and ensure both executables are on `PATH`. |
 | `Could not launch Chrome` | Install Google Chrome, or run `playwright install chromium` and set `smule.channel` to `chromium` in `job.json`. |
-| `Smule session is not logged in, and the browser is headless` | Run `stage` headed once and log in manually. The persistent profile is reused afterwards. |
-| Login times out | Increase `--login-timeout` / `smule.login_timeout_sec`, or finish login in the open Chrome window. |
-| Chrome shows `unsupported command-line flag: --no-sandbox` or the login page looks blank | Update to the latest version and retry; Windows now enables Chrome's sandbox by default, which removes the `--no-sandbox` infobar. If you are on Linux/root, set `smule.chromium_sandbox` explicitly in `job.json`. Wait a few seconds for the login screen to render, and if a social-login popup is blank, use **Sign in with Email** instead. |
+| `Smule session is not logged in, and the browser is headless` | Run `smule-auto login --job <job>` (or headed `stage` once), log in and close the normal Chrome window. The persistent profile is reused afterwards. |
+| Login times out | Increase `--timeout` for `login` or `--login-timeout` for `stage` / `smule.login_timeout_sec`, finish login in the normal Chrome window, close it, and rerun `stage`. |
+| Google shows `Couldn't sign you in` / `This browser or app may not be secure` | Log in only in the normal Chrome window opened by `login` or `stage`, not in the Playwright staging window. Update to the latest checkout if you still see the old in-browser waiting flow. Fallback: **Sign in with Email**. |
+| Normal Chrome login window does not open | Install Google Chrome or set `SMULE_AUTO_CHROME` to `chrome.exe`. Ensure no other Chrome process is using the same persistent profile. |
+| Staging Chrome shows `unsupported command-line flag: --no-sandbox` | Update to the latest version; Windows enables the staging sandbox by default, which removes the infobar. On Linux/root, set `smule.chromium_sandbox` explicitly in `job.json`. The normal Chrome login window never uses Playwright's flags. |
+| Normal Chrome login page looks blank | Wait a few seconds for Smule's JavaScript login screen to render. If a Google/Facebook/Apple popup is blocked or blank, allow popups for `smule.com` or choose **Sign in with Email**. |
 | `Could not find Smule's Redux store` | Smule may still be loading or changed its frontend. Wait, retry, and inspect `work/stage_error.png/json`. |
 | `Smule language ... was not found` | Set `smule.language` in `job.json` to an id/name printed in the error (the error lists available ids/examples). |
 | Genre lookup fails or wrong genre | Set the id explicitly: `--genre "Malay Pop=632"` or edit `job.json` `genres` to `{"id": 632, "label": "Malay Pop"}`. |
@@ -908,7 +1002,7 @@ Generated work files, media, local jobs, and browser profiles are ignored by
 | Structure state did not retain injected segments | Smule changed `initializeStructure` behavior or an async regeneration won. Inspect `stage_error.png/json`; check the browser console. |
 | Save button not found/enabled | Review the Structure screen; ensure no generated segments remain and the page finished loading. The tool never clicks Save; fix and retry. |
 | `verify` reports optional warnings | Optional checks (public page fetch, missing audio size) do not fail `ok`; inspect `work/verify.json`. Required mismatches exit 1. |
-| `verify` redirects to login | Log in with a headed run, or run `verify` without `--headless`. |
+| `verify` redirects to login | Run `smule-auto login --job <job>`, log in in normal Chrome, close it, then retry `verify`. |
 | Review audio will not play in an HTML preview pane | The default page links to sibling `instrumental_upload.mp3`, which sandboxed preview panes may not resolve. Run `review --embed-audio` (or `run --embed-audio`) to make `review.html` self-contained, or open `review.html` directly in Chrome. |
 | Need a traceback | Set `SMULE_AUTO_DEBUG=1` before running the command. |
 
@@ -927,8 +1021,10 @@ python -m compileall -q smule_auto tests
 
 Tests cover language normalization/aliases/wrapping, structure validation and
 auto sections, alignment/overrides/splits, CLI payload dry-runs, example JSON
-files, and fake-page staging logic (pre-seed order, late generation, headless
-login). They do not require a Smule login and do not perform live uploads.
+files, fake-page staging logic (pre-seed order, late generation, headless
+login), and the normal-Chrome login flow (clean Chrome flags, close/timeout
+handling, and automatic stage retry). They do not require a Smule login and do
+not perform live uploads.
 
 CI runs the same checks on Ubuntu with Python 3.10, 3.11, and 3.12 via
 `.github/workflows/ci.yml`. See `CONTRIBUTING.md` for development setup and PR
