@@ -583,8 +583,22 @@ def _is_logged_in(page: Any) -> bool:
         return False
 
 
+_LOCALE_PREFIX_RE = re.compile(r"^/[a-z]{2}(?:[-_][a-z]{2})?(?=/)")
+
+
+def _normalized_path(path: str) -> str:
+    """Return a route without Smule's optional locale prefix (for example /en)."""
+    pathname = str(path or "").split("?", 1)[0].split("#", 1)[0].strip()
+    pathname = "/" + pathname.strip("/") if pathname.strip("/") else "/"
+    pathname = _LOCALE_PREFIX_RE.sub("", pathname, count=1)
+    return pathname.rstrip("/") or "/"
+
+
+def _path_matches(path: str, expected: str) -> bool:
+    return _normalized_path(path) == _normalized_path(expected)
+
+
 def _wait_for_path(page: Any, path: str, timeout: float = 30.0) -> None:
-    target = path.rstrip("/") or "/"
     deadline = time.time() + timeout
     current = ""
     while time.time() < deadline:
@@ -592,7 +606,7 @@ def _wait_for_path(page: Any, path: str, timeout: float = 30.0) -> None:
             current = str(page.evaluate("() => window.location.pathname"))
         except Exception:
             current = ""
-        if (current.rstrip("/") or "/") == target:
+        if _path_matches(current, path):
             return
         try:
             page.wait_for_timeout(400)
@@ -684,6 +698,11 @@ def upload_audio(page: Any, upload_path: Path, log=info) -> None:
         err = (snap.get("upload") or {}).get("audioUploadError")
         if err:
             raise SmuleAutoError(f"Smule reported an audio upload error: {err}")
+        snap_path = str(snap.get("path") or "")
+        current_step = str((snap.get("upload") or {}).get("currentStep") or "")
+        if _path_matches(snap_path, DETAILS_PATH) or current_step == "DETAILS":
+            log("Audio upload completed; Smule advanced to the Details screen.")
+            break
         if (snap.get("song") or {}).get("hasAudioData"):
             break
         if not fallback_clicked and time.time() - started > 20:
@@ -730,7 +749,7 @@ def upload_audio(page: Any, upload_path: Path, log=info) -> None:
     try:
         page.wait_for_timeout(800)
         current_path = str(page.evaluate("() => window.location.pathname"))
-        if current_path.rstrip("/") != DETAILS_PATH.rstrip("/"):
+        if not _path_matches(current_path, DETAILS_PATH):
             page.evaluate(
                 "(p) => { window.__smuleAuto.navigate(p); window.__smuleAuto.changeStep('DETAILS'); }",
                 DETAILS_PATH,

@@ -19,6 +19,7 @@ from smule_auto.smule import (
     inject_structure,
     login_with_normal_chrome,
     stage_upload,
+    upload_audio,
 )
 from smule_auto.util import SmuleAutoError
 
@@ -111,6 +112,74 @@ class FakeLoginPage:
         raise AssertionError(f"Unexpected evaluate call: {script!r}")
 
 
+class FakeUploadLocator:
+    def __init__(self, page: "FakeUploadPage") -> None:
+        self.page = page
+        self.index = 0
+
+    def nth(self, index: int) -> "FakeUploadLocator":
+        self.index = index
+        return self
+
+    def set_input_files(self, path: str) -> None:
+        self.page.files.append((self.index, path))
+
+
+class FakeUploadPage:
+    """Playwright stand-in for the upload -> Details transition."""
+
+    def __init__(self) -> None:
+        self.path = "/s/upload"
+        self.url = "https://www.smule.com/s/upload"
+        self.snapshots = 0
+        self.waits = 0
+        self.files: list[tuple[int, str]] = []
+        self.navigations: list[tuple[str, Any]] = []
+        self.evaluate_calls: list[tuple[str, Any]] = []
+
+    def locator(self, selector: str) -> Any:
+        if selector == "input[type=file]":
+            return FakeUploadLocator(self)
+        if selector == "body":
+            return mock.Mock()
+        raise AssertionError(f"Unexpected locator: {selector!r}")
+
+    def wait_for_timeout(self, _ms: int) -> None:
+        self.waits += 1
+        if self.waits == 1:
+            # Smule redirects to the localized Details route after audio upload.
+            self.path = "/en/s/upload/arrangement"
+
+    def evaluate(self, script: str, arg: Any = None) -> Any:
+        self.evaluate_calls.append((script, arg))
+        if "Array.from(document.querySelectorAll('input[type=file]'))" in script:
+            return [{"i": 0, "accept": "audio/mpeg", "disabled": False, "multiple": False}]
+        if script == "() => window.__smuleAuto.snapshot()":
+            self.snapshots += 1
+            if self.snapshots == 1:
+                return {
+                    "path": "/s/upload",
+                    "upload": {"currentStep": "AUDIO", "audioUploadError": None},
+                    "song": {"hasAudioData": False, "audioData": None, "duration": None},
+                }
+            return {
+                "path": self.path,
+                "upload": {"currentStep": "DETAILS", "audioUploadError": None},
+                "song": {
+                    "hasAudioData": False,
+                    "audioData": None,
+                    "duration": 203.31,
+                },
+            }
+        if script == "() => window.location.pathname":
+            return self.path
+        if "window.__smuleAuto.navigate" in script:
+            self.navigations.append((script, arg))
+            self.path = str(arg)
+            return None
+        raise AssertionError(f"Unexpected evaluate call: {script!r}")
+
+
 class SmuleStagingLogicTests(unittest.TestCase):
     def make_segments(self) -> list[dict[str, Any]]:
         return [
@@ -155,6 +224,19 @@ class SmuleStagingLogicTests(unittest.TestCase):
         # The late Generated response must have been waited out, then replaced.
         self.assertTrue(page.structure["haveGeneratedSegments"])
         self.assert_custom_segments(page, segments)
+
+    def test_upload_audio_accepts_localized_details_route_without_audio_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            upload_path = Path(td) / "instrumental.mp3"
+            upload_path.write_bytes(b"ID3")
+            page = FakeUploadPage()
+            logs: list[str] = []
+            upload_audio(page, upload_path, logs.append)
+        self.assertEqual(page.files, [(0, str(upload_path))])
+        self.assertEqual(page.path, "/en/s/upload/arrangement")
+        self.assertEqual(page.navigations, [])
+        self.assertTrue(any("advanced to the Details screen" in line for line in logs))
+        self.assertTrue(any("Details screen ready" in line for line in logs))
 
     def test_headless_without_login_fails_immediately(self) -> None:
         page = FakeLoginPage()
