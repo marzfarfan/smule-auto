@@ -554,6 +554,13 @@ reported as warnings and do not fail verification. Results are written to
    - If everything is right, **click Save in Smule yourself**. The tool waits
      for the Save response, writes `work/save_response.json`, and closes the
      browser.
+   - While the staging window is waiting, **do not log in to Smule in another
+     browser profile or another Chrome window**. That session is not attached
+     to the staged upload and can replace the staging session. If Smule logs
+     out or rejects Save, the tool keeps the staged upload open and refreshes
+     the session in place through a temporary normal Chrome login window; log
+     in there, close it, then click Save again in the original staging window
+     if the Save was already rejected. Details are below.
 10. **Run `verify`.** Check `work/verify.json`. Optional warnings are fine if
     the required checks pass. Do a quick playback spot-check in Smule or the app.
 
@@ -641,6 +648,74 @@ with `Still not logged in after the normal Chrome login window closed.` Run
 `stage` again (or `smule-auto login --job <job>` first) and close Chrome only
 after login succeeds.
 
+#### Keeping the session attached to the staged upload
+
+Smule ties the staged upload page to the browser session in the persistent
+profile. Logging in to Smule in a different browser, a different Chrome
+profile, or another Chrome window does **not** move the upload to that session.
+Worse, a new login can replace the old session, so clicking Save in the
+staging window produces no saved arrangement or saves nothing to any account.
+
+The staging flow guards against this in four places:
+
+1. **Profile exclusivity.** Before launching Playwright or the normal login
+   window, the tool refuses to run if another Chrome process already holds the
+   persistent profile. The error names the profile path and tells you to close
+   every Chrome window using that profile. Only one Chrome process can use the
+   persistent profile at a time.
+2. **Check at upload preparation.** `stage` verifies the Redux
+   `loginState.isLoggedIn` flag (not just the upload page being present) when
+   the upload page opens and again immediately before uploading the
+   instrumental. A logged-out or login-route page is never uploaded.
+3. **Check before and during the Save wait.** The login state is verified
+   before the `READY FOR HUMAN REVIEW` wait starts and periodically while
+   waiting. The staged browser prints the signed-in Smule handle when known
+   (`Signed in to Smule as @handle ...`). The wait log also warns not to sign in
+   from another browser while the window is open.
+4. **In-place recovery after logout or a rejected Save.** If Smule logs out,
+   redirects to `/user/login`, or rejects Save with HTTP 401/403 (or a
+   login/session error body), the tool leaves the original staging page open
+   and starts a temporary normal Chrome window with a throwaway profile. Log in
+   to the Smule account that should own the upload there, using Google,
+   Facebook, Apple, or email, and close that Chrome window. The tool reads the
+   decrypted Smule cookies from the closed temporary profile, injects only
+   Smule's cookies into the running staging browser, deletes the temporary
+   profile, and resets the Save wait timer. The original upload page is never
+   closed or reloaded.
+
+```text
+========================================================================
+SMULE SESSION LOST - PRESERVING THE STAGED UPLOAD
+The staged upload remains open in the original staging browser window.
+Do NOT log in from another browser or another Chrome profile: Smule will not
+attach that session to this staged upload and may replace the old session.
+A normal Chrome window with a temporary login profile will open instead.
+Log in to the Smule account that should own this upload, then CLOSE that window.
+The finished login cookies will be copied into the staging browser automatically.
+========================================================================
+```
+
+If the rejected Save happened after you clicked Save, the original staging
+window is brought back to the front after recovery; click **Save** there again.
+Only Smule's cookies are transferred; the temporary login profile is removed
+afterwards. If you prefer to log in before starting, run `smule-auto login
+--job <job>` first and close its normal Chrome window.
+
+Recovery diagnostics:
+
+- `work/save_auth_error.json` is written when a Save response looks like a
+  logged-out/auth failure. It records the HTTP status, request URL, response
+  URL, and body preview for troubleshooting.
+- `work/save_response.json` is the final captured Save response. If recovery
+  succeeds after a rejected Save, it is overwritten by the successful retry.
+  If recovery fails, it holds the rejected response and `stage` exits with
+  `Smule Save was rejected with HTTP ... because the Smule session is no
+  longer logged in`.
+- `work/stage_error.png` and `work/stage_error.json` capture the browser page
+  if staging stops for any other reason.
+- In-place recovery is skipped for headless runs because there is no visible
+  window to log in to.
+
 #### If the login window looks blank or sign-in fails
 
 1. **Wait a few seconds.** Smule's login screen is a JavaScript app and can
@@ -685,6 +760,13 @@ after login succeeds.
 7. **If Chrome is installed in a custom location,** set
    `SMULE_AUTO_CHROME` to the full path of `chrome.exe` before running `login`
    or `stage`.
+8. **If the session is logged out or replaced while a staged upload is open,**
+   keep the original staging window open and use the temporary normal Chrome
+   login window that the tool opens. Log in there and close it; the session is
+   copied into the staging browser and the upload is preserved. Do not try to
+   rescue the upload by logging in with another browser, another Chrome
+   profile, or the default Chrome window. If the Save click was already
+   rejected, click Save again in the original staging window after recovery.
 
 #### If login times out or still fails
 
@@ -702,6 +784,10 @@ after login succeeds.
   page error occurs after login; they are not created when the normal Chrome
   login window merely times out. They show the page URL, visible text, and a
   screenshot.
+- If Save is rejected because the Smule session was replaced or logged out,
+  also inspect `work/save_auth_error.json`; `work/save_response.json` contains
+  the final Save attempt. The terminal log shows whether in-place recovery ran
+  and whether the temporary login profile produced Smule session cookies.
 - To start with a clean Smule session, close normal Chrome and rename or remove
   the profile directory, then run `smule-auto login` or `stage` again and log in
   in the normal Chrome window:

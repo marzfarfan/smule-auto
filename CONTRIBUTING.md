@@ -44,6 +44,9 @@ behavior, especially:
 - CLI validation and dry-run behavior
 - fake-page staging logic (pre-seed order, late generation, headless login)
 - normal-Chrome login flow (Chrome launch flags, close/timeout handling, stage retry)
+- session guards and Save-wait recovery (profile lock detection, login checks
+  before upload and during Save wait, cookie filtering/injection, auth-rejected
+  Save retries, headless no-recovery behavior)
 
 Live staging/verification cannot run in CI because it needs a real Smule
 session. If you test it manually, use a throwaway job and do not attach account

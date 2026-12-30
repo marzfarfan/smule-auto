@@ -13,6 +13,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -229,6 +231,50 @@ HELPERS_JS = r"""
 })()
 """
 
+SESSION_INFO_JS = r"""
+() => {
+  const info = {
+    ok: true,
+    url: location.href,
+    path: location.pathname,
+    title: document.title,
+    loginRoute: /(?:^|\/)(?:login|signin)(?:\/|$)/i.test(location.pathname),
+    storeFound: false,
+    loginState: null,
+    handle: null,
+    accountId: null,
+    uploadStateFound: false,
+    hasSongResourceUrl: false,
+  };
+  try {
+    const a = window.__smuleAuto;
+    if (a) {
+      try {
+        const root = a.getState();
+        if (root) {
+          info.storeFound = true;
+          const login = root.login || null;
+          const ls = login && login.loginState;
+          if (ls && typeof ls.isLoggedIn === 'boolean') info.loginState = ls.isLoggedIn;
+          if (ls) {
+            info.handle = ls.handle || null;
+            info.accountId = ls.accountId != null ? String(ls.accountId) : null;
+          }
+          try {
+            const st = a.uploadState ? a.uploadState() : root;
+            info.uploadStateFound = !!(st && (st.upload || st.main || st.song));
+          } catch (e) {}
+        }
+      } catch (e) {}
+    }
+    const ds = window.DataStore;
+    const sc = ds && ds.Pages && ds.Pages.Upload && ds.Pages.Upload.songConfig;
+    if (sc && sc.main && sc.main.songResourceUrl) info.hasSongResourceUrl = true;
+  } catch (e) {}
+  return info;
+}
+"""
+
 DETAILS_JS = r"""
 (payload) => {
   const a = window.__smuleAuto;
@@ -385,10 +431,38 @@ class LoginRequiredError(SmuleAutoError):
     """Raised when the persistent Smule profile has no logged-in session."""
 
 
+class SessionLostError(SmuleAutoError):
+    """Raised when Smule logs out or replaces the session during staging."""
+
+
+_PROFILE_LOCK_NAMES = ("lockfile", "SingletonLock", "SingletonSocket", "SingletonCookie")
+
+
 def _profile_dir(job: Job) -> Path:
     profile = Path(str(job.smule_opt("profile_dir") or default_profile_dir())).expanduser().resolve()
     ensure_dir(profile)
     return profile
+
+
+def _profile_lock_files(profile: Path) -> list[Path]:
+    return [profile / name for name in _PROFILE_LOCK_NAMES if (profile / name).exists()]
+
+
+def _profile_in_use(profile: Path) -> bool:
+    return bool(_profile_lock_files(profile))
+
+
+def _ensure_profile_available(profile: Path) -> None:
+    if not _profile_in_use(profile):
+        return
+    raise SmuleAutoError(
+        f"The persistent Smule Chrome profile is already in use: {profile}\n"
+        "Close every Chrome window using that profile, then run the command again.\n"
+        "Only one Chrome process can use the persistent profile at a time. Do not try "
+        "to log in from a different browser or a different Chrome profile while a staged "
+        "upload is open: those cookies cannot attach to the staged upload and logging in "
+        "elsewhere can replace its session."
+    )
 
 
 def find_normal_chrome() -> str | None:
@@ -465,6 +539,7 @@ def login_with_normal_chrome(
     log=info,
     *,
     timeout_sec: float | None = None,
+    profile: Path | None = None,
 ) -> None:
     """Open Smule in an ordinary Chrome window and wait for the user to close it.
 
@@ -473,6 +548,10 @@ def login_with_normal_chrome(
     same persistent ``--user-data-dir`` lets the user sign in with Google,
     Facebook, Apple, or Email; closing that window saves the cookies for the
     Playwright staging run that follows.
+
+    ``profile`` is an optional override used for the temporary in-place
+    session recovery profile. Normal logins and the ``login`` command always
+    use the job's persistent profile.
     """
 
     exe = find_normal_chrome()
@@ -481,7 +560,12 @@ def login_with_normal_chrome(
             "A normal Google Chrome window is needed for Smule login, but Chrome was not found. "
             "Install Google Chrome or set SMULE_AUTO_CHROME to chrome.exe, then retry."
         )
-    profile = _profile_dir(job)
+    if profile is None:
+        profile = _profile_dir(job)
+    else:
+        profile = Path(profile).expanduser().resolve()
+        ensure_dir(profile)
+    _ensure_profile_available(profile)
     _reset_smule_zoom(profile)
     timeout = float(
         timeout_sec
@@ -523,6 +607,14 @@ def login_with_normal_chrome(
                 "(or run: smule-auto login --job <job>)."
             )
         time.sleep(0.5)
+    release_deadline = time.time() + 15.0
+    while _profile_in_use(profile) and time.time() < release_deadline:
+        time.sleep(0.25)
+    if _profile_in_use(profile):
+        raise SmuleAutoError(
+            f"Chrome closed, but profile {profile} is still locked by another Chrome process. "
+            "Close every Chrome window using this profile, then retry."
+        )
     log("Normal Chrome login window closed. Reusing the saved profile with Playwright...")
 
 
@@ -536,6 +628,7 @@ def browser_context(job: Job, *, headless: bool | None = None) -> Iterator[Any]:
         ) from exc
 
     profile = _profile_dir(job)
+    _ensure_profile_available(profile)
     _reset_smule_zoom(profile)
     channel = str(job.smule_opt("channel", "chrome") or "chrome")
     headless_value = bool(job.smule_opt("headless", False) if headless is None else headless)
@@ -621,30 +714,81 @@ def _snapshot(page: Any) -> dict[str, Any]:
         return page.evaluate("() => window.__smuleAuto.snapshot()")
 
 
-def _is_logged_in(page: Any) -> bool:
+def _session_info(page: Any) -> dict[str, Any]:
+    """Return a normalized snapshot of Smule's logged-in state.
+
+    ``ok`` is false when the page is not a Smule app page or has not rendered
+    its Redux store yet; callers distinguish that "unknown" state from an
+    explicit logout instead of treating a transient navigation as a logout.
+    """
+
     try:
-        return bool(
-            page.evaluate(
-                """() => {
-                  try {
-                    const ds = window.DataStore;
-                    const up = ds && ds.Pages && ds.Pages.Upload;
-                    const sc = up && up.songConfig;
-                    if (sc && sc.main && sc.main.songResourceUrl) return true;
-                    const a = window.__smuleAuto;
-                    if (a) {
-                      const root = a.getState();
-                      if (root && root.login && root.login.loginState && root.login.loginState.isLoggedIn) return true;
-                      const st = a.uploadState ? a.uploadState() : root;
-                      if (st && st.upload && st.main) return true;
-                    }
-                  } catch (e) {}
-                  return false;
-                }"""
-            )
-        )
-    except Exception:
+        raw = page.evaluate(SESSION_INFO_JS)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": "session info was not a JSON object"}
+    info = dict(raw)
+    info["ok"] = True
+    return info
+
+
+def _session_health(info: dict[str, Any] | Any) -> bool | None:
+    """Classify a session snapshot as logged in, logged out, or unknown."""
+
+    if not isinstance(info, dict) or not info.get("ok"):
+        return None
+    if info.get("loginRoute"):
         return False
+    state = info.get("loginState")
+    if state is True:
+        return True
+    if state is False:
+        return False
+    if info.get("hasSongResourceUrl") or info.get("uploadStateFound"):
+        return True
+    return None
+
+
+def _session_label(info: dict[str, Any]) -> str:
+    handle = str(info.get("handle") or "").strip()
+    account_id = str(info.get("accountId") or "").strip()
+    if handle and account_id:
+        return f"@{handle.lstrip('@')} (account {account_id})"
+    if handle:
+        return f"@{handle.lstrip('@')}"
+    if account_id:
+        return f"account {account_id}"
+    return "unknown Smule account"
+
+
+def _is_logged_in(page: Any) -> bool:
+    return _session_health(_session_info(page)) is True
+
+
+def _require_session_active(
+    page: Any,
+    log=info,
+    *,
+    when: str = "staging",
+    exc_type: type[SmuleAutoError] = SessionLostError,
+) -> dict[str, Any]:
+    """Fail if the page explicitly says the Smule session is logged out.
+
+    Unknown states (for example a page that is still mounting) are returned to
+    the caller unchanged. Exact login-route checks and the Redux
+    ``loginState.isLoggedIn`` flag are treated as authoritative.
+    """
+
+    info = _session_info(page)
+    if _session_health(info) is False:
+        label = info.get("path") or info.get("url") or "Smule login"
+        raise exc_type(
+            f"Smule session is logged out {when} (current page: {label}). "
+            "The upload is tied to this browser profile's session; use the "
+            "normal Chrome login flow opened by this tool instead of another browser."
+        )
+    return info
 
 
 _LOCALE_PREFIX_RE = re.compile(r"^/[a-z]{2}(?:[-_][a-z]{2})?(?=/)")
@@ -696,7 +840,8 @@ def ensure_upload_page(
     _install_helpers(page)
     _wait_for_store(page, timeout=30.0)
 
-    if not _is_logged_in(page):
+    session = _session_info(page)
+    if _session_health(session) is not True:
         effective_headless = bool(job.smule_opt("headless", False) if headless is None else headless)
         if effective_headless:
             raise SmuleAutoError(
@@ -716,6 +861,8 @@ def ensure_upload_page(
             "Upload page loaded, but no file input appeared. Smule may have changed its upload page."
         ) from exc
     log("Upload page ready (logged in).")
+    if session.get("handle") or session.get("accountId"):
+        log(f"Signed in to Smule as {_session_label(session)}.")
 
 
 def _choose_audio_input(page: Any) -> int:
@@ -1511,17 +1658,300 @@ def payload_summary(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Session recovery
+# ---------------------------------------------------------------------------
+
+_SMULE_AUTH_COOKIE_NAMES = (
+    "_smule_session",
+    "_smule_web_session",
+    "smule_id_production",
+    "smule_production_refresh",
+)
+_COOKIE_TRANSFER_KEYS = (
+    "name",
+    "value",
+    "domain",
+    "path",
+    "expires",
+    "httpOnly",
+    "secure",
+    "sameSite",
+)
+
+
+def _is_smule_cookie(cookie: Any) -> bool:
+    if not isinstance(cookie, dict):
+        return False
+    domain = str(cookie.get("domain") or "").strip().lower().lstrip(".")
+    return domain == "smule.com" or domain.endswith(".smule.com")
+
+
+def _smule_cookies_for_transfer(cookies: Any) -> list[dict[str, Any]]:
+    """Copy only Smule cookies into a format accepted by ``add_cookies``."""
+
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for cookie in cookies or []:
+        if not _is_smule_cookie(cookie):
+            continue
+        item = {key: cookie[key] for key in _COOKIE_TRANSFER_KEYS if key in cookie and cookie[key] is not None}
+        name = str(item.get("name") or "")
+        value = item.get("value")
+        if not name or not isinstance(value, str):
+            continue
+        domain = str(item.get("domain") or "").lstrip(".").lower()
+        path = str(item.get("path") or "/")
+        key = (name, domain, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result
+
+
+def _has_smule_auth_cookie(cookies: Any) -> bool:
+    names = {str(c.get("name") or "") for c in cookies or [] if _is_smule_cookie(c)}
+    return bool(names.intersection(_SMULE_AUTH_COOKIE_NAMES))
+
+
+def _read_profile_cookies(
+    profile: Path,
+    *,
+    channel: str = "chrome",
+    sandbox: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Read decrypted cookies from a closed Chrome profile.
+
+    The staging browser already owns its own Playwright driver, so this runs a
+    short-lived headless persistent context in a worker thread to let Chrome
+    decrypt the temporary login profile's cookies. Only Smule's cookies are
+    copied back into the running staging browser afterwards.
+    """
+
+    result: dict[str, Any] = {}
+
+    def worker() -> None:
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as p:
+                kwargs: dict[str, Any] = {"headless": True}
+                if channel:
+                    kwargs["channel"] = channel
+                if sandbox is not None:
+                    kwargs["chromium_sandbox"] = bool(sandbox)
+                ctx = p.chromium.launch_persistent_context(str(profile), **kwargs)
+                try:
+                    result["cookies"] = list(ctx.cookies())
+                finally:
+                    ctx.close()
+        except Exception as exc:
+            result["error"] = f"{type(exc).__name__}: {exc}"
+
+    thread = threading.Thread(target=worker, name="smule-cookie-transfer", daemon=True)
+    thread.start()
+    thread.join(timeout=90.0)
+    if thread.is_alive():
+        raise SmuleAutoError(
+            "Timed out reading the Smule login cookies from the temporary Chrome profile."
+        )
+    if "error" in result:
+        raise SmuleAutoError(
+            "Could not read the Smule login cookies after the normal Chrome window closed: "
+            f"{result['error']}"
+        )
+    return list(result.get("cookies") or [])
+
+
+def _recover_session_in_place(
+    page: Any,
+    job: Job,
+    log=info,
+    *,
+    login_timeout_sec: float | None = None,
+) -> dict[str, Any]:
+    """Re-authenticate without closing the staged upload.
+
+    The upload lives in this browser page's Redux state. Opening a second
+    browser/profile does not attach that state to the new session, so the
+    recovery opens normal Chrome with a throwaway profile (allowing Google
+    sign-in), reads its Smule cookies, and adds them to the *running* staging
+    browser context. The original page and its staged upload stay open.
+    """
+
+    ctx = getattr(page, "context", None)
+    if ctx is None or not hasattr(ctx, "add_cookies"):
+        raise SessionLostError(
+            "The Smule session was lost, and this page has no browser context for "
+            "in-place session recovery."
+        )
+
+    log("=" * 72)
+    log("SMULE SESSION LOST - PRESERVING THE STAGED UPLOAD")
+    log("The staged upload remains open in the original staging browser window.")
+    log("Do NOT log in from another browser or another Chrome profile: Smule will not")
+    log("attach that session to this staged upload and may replace the old session.")
+    log("A normal Chrome window with a temporary login profile will open instead.")
+    log("Log in to the Smule account that should own this upload, then CLOSE that window.")
+    log("The finished login cookies will be copied into the staging browser automatically.")
+    log("=" * 72)
+
+    temp_profile = Path(tempfile.mkdtemp(prefix="smule-auto-relogin-"))
+    try:
+        login_with_normal_chrome(
+            job,
+            log,
+            timeout_sec=login_timeout_sec,
+            profile=temp_profile,
+        )
+        channel = str(job.smule_opt("channel", "chrome") or "chrome")
+        cookies = _read_profile_cookies(
+            temp_profile,
+            channel=channel,
+            sandbox=_chromium_sandbox_enabled(job),
+        )
+        smule_cookies = _smule_cookies_for_transfer(cookies)
+        if not _has_smule_auth_cookie(smule_cookies):
+            raise SessionLostError(
+                "The normal Chrome login window closed without saving a Smule login session. "
+                "The staged upload is still open; log in fully before closing the next login window."
+            )
+        ctx.add_cookies(smule_cookies)
+        try:
+            current = ctx.cookies([SMULE_BASE])
+            if not _has_smule_auth_cookie(current):
+                raise SessionLostError(
+                    "The new Smule session cookies did not appear in the staging browser."
+                )
+        except SessionLostError:
+            raise
+        except Exception:
+            # Some test doubles do not implement reading cookies back. Cookie
+            # injection is the operation that matters for the live browser.
+            pass
+        auth_names = sorted(
+            {
+                str(c.get("name"))
+                for c in smule_cookies
+                if str(c.get("name") or "") in _SMULE_AUTH_COOKIE_NAMES
+            }
+        )
+        log(
+            f"Imported {len(smule_cookies)} Smule cookies ({', '.join(auth_names)}) "
+            "into the running staging browser."
+        )
+        log("Staged upload preserved. The refreshed session is now active in this window.")
+        return {"cookie_count": len(smule_cookies), "auth_cookie_names": auth_names}
+    finally:
+        for attempt in range(5):
+            try:
+                shutil.rmtree(temp_profile)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                if attempt == 4:
+                    break
+                time.sleep(0.3)
+
+
+def _is_login_route_url(url: Any) -> bool:
+    path = urllib.parse.urlsplit(str(url or "")).path or ""
+    return bool(re.search(r"(?:^|/)(?:login|signin)(?:/|$)", path, re.IGNORECASE))
+
+
+def _save_response_looks_logged_out(
+    status: int,
+    body: Any,
+    text: str,
+    response_url: str = "",
+) -> bool:
+    if int(status) in (401, 403):
+        return True
+    if _is_login_route_url(response_url):
+        return True
+    if isinstance(body, dict):
+        code = body.get("code") or body.get("statusCode") or body.get("status")
+        if str(code).strip() in {"401", "403"}:
+            return True
+        for key in ("error", "errorMessage", "message", "detail", "reason"):
+            value = body.get(key)
+            if not isinstance(value, str):
+                continue
+            lowered = value.lower()
+            if any(
+                phrase in lowered
+                for phrase in (
+                    "not logged in",
+                    "logged out",
+                    "login required",
+                    "login_required",
+                    "unauthorized",
+                    "unauthenticated",
+                    "session expired",
+                    "invalid session",
+                    "session invalid",
+                    "sign in required",
+                )
+            ):
+                return True
+    return False
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutError"
+
+
+# ---------------------------------------------------------------------------
 # Staging
 # ---------------------------------------------------------------------------
 
 
-def _wait_for_save(page: Any, job: Job, log=info, *, timeout_sec: float | None = None) -> dict[str, Any]:
+def _wait_for_save(
+    page: Any,
+    job: Job,
+    log=info,
+    *,
+    timeout_sec: float | None = None,
+    allow_relogin: bool | None = None,
+) -> dict[str, Any]:
     timeout = float(timeout_sec if timeout_sec is not None else job.smule_opt("save_timeout_sec", 900))
+    if allow_relogin is None:
+        allow_relogin = not bool(job.smule_opt("headless", False))
+    login_timeout = job.smule_opt("login_timeout_sec", 600)
+    max_recoveries = 2
+    recoveries = 0
+    needs_healthy_observation = False
+
+    def recover_session(reason: str) -> bool:
+        nonlocal recoveries, deadline, needs_healthy_observation
+        if not allow_relogin or recoveries >= max_recoveries:
+            return False
+        recoveries += 1
+        log(reason)
+        log("The staged upload is preserved in this browser; login will be refreshed in place.")
+        _recover_session_in_place(page, job, log, login_timeout_sec=login_timeout)
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        # Injecting cookies may leave the already-rendered Redux login state
+        # stale for a moment. Do not immediately start a second login from that
+        # same stale state; wait until we observe a healthy session (or a Save
+        # response rejects the restored cookies).
+        needs_healthy_observation = True
+        # A manual login can take several minutes. Give the human the full Save
+        # wait again once the session is usable, rather than expiring while
+        # they were logging in.
+        deadline = time.time() + timeout
+        return True
+
     log("")
     log("=" * 72)
     log("READY FOR HUMAN REVIEW - AUTOMATION WILL NOT CLICK SAVE")
     log("Review title, artist, cover, lyrics, timing, and structure in the open browser.")
     log("When everything looks right, click Save in Smule yourself.")
+    log("Do not sign in to Smule in another browser or Chrome profile while this window is open.")
     log(f"Waiting up to {int(timeout)}s for POST {SAVE_PATH} ...")
     log("=" * 72)
     try:
@@ -1529,76 +1959,140 @@ def _wait_for_save(page: Any, job: Job, log=info, *, timeout_sec: float | None =
     except Exception:
         pass
 
-    try:
-        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-    except Exception:
-        PlaywrightTimeoutError = TimeoutError  # type: ignore[assignment]
+    initial_session = _session_info(page)
+    initial_health = _session_health(initial_session)
+    if initial_health is True:
+        log(f"Smule session verified before Save wait: {_session_label(initial_session)}.")
+    elif initial_health is False:
+        if not recover_session("Smule session is already logged out before the Save wait."):
+            raise SessionLostError(
+                "Smule session is logged out before the Save wait. The staged upload cannot "
+                "be saved until the session is refreshed; re-run stage or log in with normal Chrome."
+            )
 
-    try:
-        with page.expect_response(
-            lambda r: SAVE_PATH in r.url and r.request.method.upper() == "POST",
-            timeout=timeout * 1000,
-        ) as resp_info:
-            pass
-        response = resp_info.value
-    except PlaywrightTimeoutError as exc:
-        raise SmuleAutoError(
-            f"Timed out after {int(timeout)}s waiting for Smule Save (POST {SAVE_PATH}). "
-            "No save request was observed. Check the browser for validation errors; "
-            "re-run stage when ready, or raise smule.save_timeout_sec in job.json."
-        ) from exc
-    except Exception as exc:
-        raise SmuleAutoError(
-            f"Browser closed or failed while waiting for human Save: {exc}"
-        ) from exc
-
-    status = int(response.status)
-    text = ""
-    try:
-        text = response.text()
-    except Exception:
-        pass
-    body: Any = None
-    if text:
-        try:
-            body = json.loads(text)
-        except Exception:
-            body = None
-    arr_key = None
-    web_url = None
-    if isinstance(body, dict):
-        arr_key = body.get("arr_key") or body.get("arrKey")
-        web_url = body.get("webUrl") or body.get("web_url") or body.get("url")
-        if isinstance(web_url, str) and web_url.startswith("/"):
-            web_url = SMULE_BASE + web_url
-    save_info: dict[str, Any] = {
-        "captured_at": now_iso(),
-        "status": status,
-        "url": response.url,
-        "method": "POST",
-        "arr_key": arr_key,
-        "web_url": web_url,
-        "body": body,
-        "body_text": None if body is not None else text[:10000],
-    }
-    write_json(job.work_dir / "save_response.json", save_info)
-
-    if not (200 <= status < 300):
-        preview = (text or "")[:1000]
-        raise SmuleAutoError(
-            f"Smule Save failed with HTTP {status}. Response preview: {preview}\n"
-            f"Saved response details to {job.work_dir / 'save_response.json'}."
+    def is_save_response(response: Any) -> bool:
+        request = getattr(response, "request", None)
+        request_url = str(
+            getattr(request, "url", None) or getattr(response, "url", "") or ""
         )
-    log(f"Save response captured: HTTP {status}, arr_key={arr_key}, web_url={web_url}")
-    if isinstance(body, dict):
-        if body.get("arrUpdated") is False:
-            warn("Save response has arrUpdated=false; verify the arrangement before relying on it.")
-        if body.get("hasLyrics") is False:
-            warn("Save response has hasLyrics=false; verify lyrics in the edit page.")
-    if not arr_key and not web_url:
-        warn("Save response did not contain arr_key or webUrl; run verify after checking the edit page.")
-    log(f"Wrote {job.work_dir / 'save_response.json'}")
-    return save_info
+        method = str(getattr(request, "method", "POST") or "POST").upper()
+        return SAVE_PATH in request_url and method == "POST"
+
+    deadline = time.time() + timeout
+    last_session_check = 0.0
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise SmuleAutoError(
+                f"Timed out after {int(timeout)}s waiting for Smule Save (POST {SAVE_PATH}). "
+                "No save request was observed. Check the browser for validation errors; "
+                "re-run stage when ready, or raise smule.save_timeout_sec in job.json."
+            )
+        slice_timeout = min(2.0, max(0.05, remaining))
+        try:
+            with page.expect_response(is_save_response, timeout=slice_timeout * 1000) as resp_info:
+                pass
+            response = resp_info.value
+        except Exception as exc:
+            if not _is_timeout_exception(exc):
+                raise SmuleAutoError(
+                    f"Browser closed or failed while waiting for human Save: {exc}"
+                ) from exc
+            now = time.time()
+            if now - last_session_check >= 1.0 or now >= deadline:
+                last_session_check = now
+                health = _session_health(_session_info(page))
+                if health is True:
+                    needs_healthy_observation = False
+                elif health is False and not needs_healthy_observation:
+                    if not recover_session(
+                        "Smule session was logged out or replaced while waiting for Save."
+                    ):
+                        raise SessionLostError(
+                            "Smule session was logged out or replaced while the staged upload "
+                            "was waiting for Save. The upload is tied to this browser profile's "
+                            "session; log in with the tool's normal Chrome flow instead of a "
+                            "different browser, then run stage again."
+                        )
+                    last_session_check = time.time()
+            continue
+
+        status = int(response.status)
+        text = ""
+        try:
+            text = response.text()
+        except Exception:
+            pass
+        body: Any = None
+        if text:
+            try:
+                body = json.loads(text)
+            except Exception:
+                body = None
+        arr_key = None
+        web_url = None
+        if isinstance(body, dict):
+            arr_key = body.get("arr_key") or body.get("arrKey")
+            web_url = body.get("webUrl") or body.get("web_url") or body.get("url")
+            if isinstance(web_url, str) and web_url.startswith("/"):
+                web_url = SMULE_BASE + web_url
+        response_url = str(getattr(response, "url", "") or "")
+        request = getattr(response, "request", None)
+        response_request_url = str(getattr(request, "url", None) or response_url)
+        save_info: dict[str, Any] = {
+            "captured_at": now_iso(),
+            "status": status,
+            "url": response_url or response_request_url,
+            "method": "POST",
+            "arr_key": arr_key,
+            "web_url": web_url,
+            "body": body,
+            "body_text": None if body is not None else text[:10000],
+        }
+
+        if _save_response_looks_logged_out(status, body, text, response_url):
+            write_json(
+                job.work_dir / "save_auth_error.json",
+                {
+                    **save_info,
+                    "request_url": response_request_url,
+                    "response_url": response_url,
+                },
+            )
+            # Keep the rejected response on disk even if the login recovery
+            # window times out; a successful retry later overwrites this file.
+            write_json(job.work_dir / "save_response.json", save_info)
+            if recover_session(
+                f"Smule rejected Save with HTTP {status} because the login session is no longer valid."
+            ):
+                log("Click Save again in the original staging window to retry with the refreshed session.")
+                last_session_check = time.time()
+                continue
+            raise SessionLostError(
+                f"Smule Save was rejected with HTTP {status} because the Smule session is "
+                "no longer logged in. The upload was not saved to the account. Log in to Smule "
+                "with normal Chrome, then run stage again; do not log in from another browser "
+                "while a staged upload is open."
+            )
+
+        write_json(job.work_dir / "save_response.json", save_info)
+
+        if not (200 <= status < 300):
+            preview = (text or "")[:1000]
+            raise SmuleAutoError(
+                f"Smule Save failed with HTTP {status}. Response preview: {preview}\n"
+                f"Saved response details to {job.work_dir / 'save_response.json'}."
+            )
+        log(f"Save response captured: HTTP {status}, arr_key={arr_key}, web_url={web_url}")
+        if isinstance(body, dict):
+            if body.get("arrUpdated") is False:
+                warn("Save response has arrUpdated=false; verify the arrangement before relying on it.")
+            if body.get("hasLyrics") is False:
+                warn("Save response has hasLyrics=false; verify lyrics in the edit page.")
+        if not arr_key and not web_url:
+            warn("Save response did not contain arr_key or webUrl; run verify after checking the edit page.")
+        log(f"Wrote {job.work_dir / 'save_response.json'}")
+        return save_info
 
 
 def stage_upload(
@@ -1650,11 +2144,26 @@ def stage_upload(
                         login_timeout_sec=login_timeout_sec,
                         headless=headless,
                     )
+                    # Re-check immediately before uploading: never upload audio
+                    # under a profile that has already been logged out or
+                    # replaced by another browser session.
+                    _require_session_active(
+                        page,
+                        log,
+                        when="before upload",
+                        exc_type=LoginRequiredError,
+                    )
                     upload_audio(page, Path(payload["_upload_path"]), log)
                     apply_details(page, payload, log)
                     inject_lyrics(page, payload, log)
                     inject_structure(page, payload["segments"], log)
-                    save_info = _wait_for_save(page, job, log, timeout_sec=save_timeout_sec)
+                    save_info = _wait_for_save(
+                        page,
+                        job,
+                        log,
+                        timeout_sec=save_timeout_sec,
+                        allow_relogin=not effective_headless,
+                    )
                 except LoginRequiredError:
                     login_required = True
                 except Exception:

@@ -5,19 +5,34 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
 from smule_auto.config import Job
-from smule_auto.constants import NULL_HUMAN_TS, STRUCTURE_PATH, UPLOAD_URL
+from smule_auto.constants import NULL_HUMAN_TS, SMULE_BASE, STRUCTURE_PATH, UPLOAD_URL
 from smule_auto.smule import (
     DETAILS_JS,
     HELPERS_JS,
+    SESSION_INFO_JS,
     STRUCTURE_JS,
     LoginRequiredError,
+    SessionLostError,
     _chromium_sandbox_enabled,
+    _ensure_profile_available,
+    _has_smule_auth_cookie,
+    _is_logged_in,
+    _profile_in_use,
+    _read_profile_cookies,
+    _recover_session_in_place,
+    _require_session_active,
     _reset_smule_zoom,
     _resolve_language,
+    _save_response_looks_logged_out,
+    _session_health,
+    _session_info,
+    _smule_cookies_for_transfer,
+    _wait_for_save,
     build_smule_lyrics,
     ensure_upload_page,
     expected_saved_lyric_lines,
@@ -183,6 +198,119 @@ class FakeUploadPage:
             self.path = str(arg)
             return None
         raise AssertionError(f"Unexpected evaluate call: {script!r}")
+
+
+class FakeSaveResponse:
+    def __init__(
+        self,
+        status: int,
+        body: Any = None,
+        *,
+        url: str = SMULE_BASE + "/s/upload/arr/save",
+        request_url: str | None = None,
+    ) -> None:
+        self.status = status
+        self.url = url
+        self.request_url = request_url or url
+        self._text = json.dumps(body) if isinstance(body, (dict, list)) else str(body or "")
+        self.request = SimpleNamespace(url=self.request_url, method="POST")
+
+    def text(self) -> str:
+        return self._text
+
+
+class FakeExpectResponse:
+    def __init__(self, page: "FakeSavePage") -> None:
+        self.page = page
+        self.value: Any = None
+
+    def __enter__(self) -> "FakeExpectResponse":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool:
+        if exc_type is not None:
+            return False
+        self.value = self.page.next_wait_result()
+        return False
+
+
+class FakeSavePage:
+    """Playwright stand-in for the Save wait and session watcher."""
+
+    def __init__(
+        self,
+        session: dict[str, Any] | None = None,
+        responses: list[Any] | None = None,
+    ) -> None:
+        self.session = dict(
+            session
+            if session is not None
+            else {
+                "ok": True,
+                "url": UPLOAD_URL,
+                "path": "/s/upload/arrangement/lyrics/clip",
+                "loginRoute": False,
+                "loginState": True,
+                "handle": "singer",
+                "accountId": "123",
+            }
+        )
+        self.responses = list(responses or [])
+        self.wait_actions: list[str] = []
+        self.front_calls = 0
+
+    def bring_to_front(self) -> None:
+        self.front_calls += 1
+
+    def evaluate(self, script: str, _arg: Any = None) -> Any:
+        if script == SESSION_INFO_JS:
+            return copy.deepcopy(self.session)
+        raise AssertionError(f"Unexpected evaluate call: {script!r}")
+
+    def expect_response(self, _predicate: Any, *, timeout: float) -> FakeExpectResponse:
+        return FakeExpectResponse(self)
+
+    def next_wait_result(self) -> Any:
+        if not self.wait_actions:
+            raise TimeoutError("no scripted save response")
+        action = self.wait_actions.pop(0)
+        if action == "timeout":
+            raise TimeoutError("timed out waiting for Save")
+        if action == "logout":
+            self.session["loginState"] = False
+            self.session["path"] = "/user/login"
+            raise TimeoutError("timed out waiting for Save")
+        if action == "login_route":
+            self.session["loginRoute"] = True
+            self.session["path"] = "/user/login"
+            raise TimeoutError("timed out waiting for Save")
+        if action == "response":
+            if not self.responses:
+                raise AssertionError("No scripted FakeSaveResponse left")
+            return self.responses.pop(0)
+        raise AssertionError(f"Unknown wait action: {action!r}")
+
+
+class FakeContext:
+    def __init__(self) -> None:
+        self.added: list[dict[str, Any]] = []
+        self.cookies_to_return: list[dict[str, Any]] = []
+
+    def add_cookies(self, cookies: list[dict[str, Any]]) -> None:
+        self.added.extend(copy.deepcopy(cookies))
+        self.cookies_to_return = copy.deepcopy(cookies)
+
+    def cookies(self, _urls: Any = None) -> list[dict[str, Any]]:
+        return copy.deepcopy(self.cookies_to_return)
+
+
+class FakeRecoverPage:
+    def __init__(self) -> None:
+        self.context = FakeContext()
+        self.front_calls = 0
+
+    def bring_to_front(self) -> None:
+        self.front_calls += 1
 
 
 class SmuleStagingLogicTests(unittest.TestCase):
@@ -560,6 +688,332 @@ class SmuleStagingLogicTests(unittest.TestCase):
             prefs_path.parent.mkdir(parents=True)
             prefs_path.write_text("{not valid json", encoding="utf-8")
             self.assertFalse(_reset_smule_zoom(profile))
+
+    def test_session_health_trusts_explicit_login_state_and_login_route(self) -> None:
+        self.assertTrue(_session_health({"ok": True, "loginState": True}))
+        self.assertTrue(_session_health({"ok": True, "loginState": None, "hasSongResourceUrl": True}))
+        self.assertFalse(
+            _session_health(
+                {
+                    "ok": True,
+                    "loginState": False,
+                    "hasSongResourceUrl": True,
+                    "uploadStateFound": True,
+                }
+            )
+        )
+        self.assertFalse(_session_health({"ok": True, "loginRoute": True, "loginState": True}))
+        self.assertIsNone(_session_health({"ok": False}))
+        self.assertIsNone(_session_health({"ok": True, "loginState": None}))
+        self.assertIsNone(_session_health(None))
+
+    def test_is_logged_in_uses_page_session_snapshot(self) -> None:
+        class SnapshotPage:
+            def __init__(self, payload: Any) -> None:
+                self.payload = payload
+
+            def evaluate(self, script: str, _arg: Any = None) -> Any:
+                if script != SESSION_INFO_JS:
+                    raise AssertionError(f"Unexpected evaluate call: {script!r}")
+                return self.payload
+
+        logged_in = {
+            "ok": True,
+            "loginRoute": False,
+            "loginState": True,
+            "handle": "singer",
+            "accountId": "123",
+        }
+        self.assertTrue(_is_logged_in(SnapshotPage(logged_in)))
+        self.assertFalse(_is_logged_in(SnapshotPage({**logged_in, "loginState": False})))
+        self.assertFalse(_is_logged_in(SnapshotPage({**logged_in, "loginRoute": True})))
+        self.assertFalse(_is_logged_in(SnapshotPage(False)))
+
+    def test_require_session_active_raises_for_explicit_logout_only(self) -> None:
+        page = FakeSavePage(session={"ok": True, "loginRoute": True, "loginState": None})
+        with self.assertRaises(SessionLostError):
+            _require_session_active(page, noop_log, when="before Save")
+        with self.assertRaises(LoginRequiredError):
+            _require_session_active(
+                page,
+                noop_log,
+                when="before upload",
+                exc_type=LoginRequiredError,
+            )
+        # An object without an evaluate method is an unknown state, not a logout.
+        unknown = _require_session_active(object(), noop_log)
+        self.assertFalse(unknown["ok"])
+
+    def test_profile_in_use_detects_chrome_lock_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / "profile"
+            profile.mkdir()
+            self.assertFalse(_profile_in_use(profile))
+            _ensure_profile_available(profile)
+            (profile / "lockfile").write_text("", encoding="utf-8")
+            self.assertTrue(_profile_in_use(profile))
+            with self.assertRaises(SmuleAutoError) as ctx:
+                _ensure_profile_available(profile)
+            self.assertIn("already in use", str(ctx.exception))
+            self.assertIn("different browser", str(ctx.exception))
+
+    def test_normal_chrome_login_can_use_temporary_override_profile(self) -> None:
+        class FakeProc:
+            def poll(self) -> int:
+                return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            job = Job(dir=Path(td) / "job", data={})
+            default_profile = (Path(td) / "default-profile").resolve()
+            override = (Path(td) / "relogin-profile").resolve()
+            with (
+                mock.patch("smule_auto.smule.find_normal_chrome", return_value="chrome.exe"),
+                mock.patch("smule_auto.smule.subprocess.Popen", return_value=FakeProc()) as popen,
+                mock.patch("smule_auto.smule.time.sleep", return_value=None),
+            ):
+                login_with_normal_chrome(job, noop_log, timeout_sec=30, profile=override)
+            args = popen.call_args.args[0]
+            self.assertIn(f"--user-data-dir={override}", args)
+            self.assertNotIn(f"--user-data-dir={default_profile}", args)
+            self.assertTrue(override.is_dir())
+
+    def test_smule_cookie_transfer_filters_other_domains_and_tracks_auth(self) -> None:
+        cookies = [
+            {
+                "name": "_smule_session",
+                "value": "s",
+                "domain": ".smule.com",
+                "path": "/",
+                "expires": 2000000000,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Lax",
+                "extra": "drop-me",
+            },
+            {
+                "name": "smule_production_refresh",
+                "value": "r",
+                "domain": "www.smule.com",
+                "path": "/",
+                "expires": 2000000000,
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Lax",
+            },
+            {
+                "name": "SID",
+                "value": "google",
+                "domain": ".google.com",
+                "path": "/",
+                "expires": 2000000000,
+            },
+        ]
+        transferred = _smule_cookies_for_transfer(cookies)
+        self.assertEqual(
+            [c["name"] for c in transferred],
+            ["_smule_session", "smule_production_refresh"],
+        )
+        self.assertNotIn("extra", transferred[0])
+        self.assertTrue(_has_smule_auth_cookie(transferred))
+        self.assertFalse(_has_smule_auth_cookie([c for c in cookies if c["domain"] == ".google.com"]))
+        self.assertEqual(_smule_cookies_for_transfer(transferred), transferred)
+
+    def test_save_response_login_detection(self) -> None:
+        self.assertTrue(_save_response_looks_logged_out(401, None, "", SMULE_BASE + "/s/upload/arr/save"))
+        self.assertTrue(_save_response_looks_logged_out(403, None, "", SMULE_BASE + "/s/upload/arr/save"))
+        self.assertTrue(
+            _save_response_looks_logged_out(
+                200,
+                {"error": "Session expired, please log in"},
+                "",
+                SMULE_BASE + "/s/upload/arr/save",
+            )
+        )
+        self.assertTrue(
+            _save_response_looks_logged_out(200, None, "<html></html>", SMULE_BASE + "/user/login")
+        )
+        self.assertFalse(
+            _save_response_looks_logged_out(
+                200,
+                {"arr_key": "abc", "arrUpdated": True},
+                "",
+                SMULE_BASE + "/s/upload/arr/save",
+            )
+        )
+        self.assertFalse(_save_response_looks_logged_out(500, None, "server error", SMULE_BASE + "/s/upload/arr/save"))
+
+    def test_wait_for_save_recovers_from_logout_during_wait(self) -> None:
+        page = FakeSavePage()
+        page.wait_actions = ["logout", "response"]
+        page.responses = [FakeSaveResponse(200, {"arr_key": "arr-1", "webUrl": "/song/x"})]
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            job = Job(dir=Path(td), data={})
+            recovery_calls: list[tuple[Any, Any, Any]] = []
+
+            def fake_recover(page_arg: Any, job_arg: Any, log_arg: Any, *, login_timeout_sec: Any = None) -> dict[str, Any]:
+                recovery_calls.append((page_arg, job_arg, log_arg))
+                log_arg("fake recovery completed")
+                page_arg.session.update(
+                    loginState=True,
+                    loginRoute=False,
+                    path="/s/upload/arrangement/lyrics/clip",
+                )
+                return {"cookie_count": 4}
+
+            with mock.patch("smule_auto.smule._recover_session_in_place", side_effect=fake_recover):
+                result = _wait_for_save(page, job, logs.append, timeout_sec=5)
+
+            self.assertEqual(result["status"], 200)
+            self.assertEqual(result["arr_key"], "arr-1")
+            self.assertEqual(len(recovery_calls), 1)
+            self.assertTrue((job.work_dir / "save_response.json").exists())
+            self.assertFalse((job.work_dir / "save_auth_error.json").exists())
+            self.assertTrue(any("logged out or replaced" in line for line in logs))
+            self.assertTrue(any("fake recovery completed" in line for line in logs))
+
+    def test_wait_for_save_does_not_retrigger_login_for_stale_redux_state(self) -> None:
+        page = FakeSavePage()
+        page.wait_actions = ["logout", "logout", "response"]
+        page.responses = [FakeSaveResponse(200, {"arr_key": "arr-stale", "webUrl": "/song/z"})]
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            job = Job(dir=Path(td), data={})
+            with mock.patch("smule_auto.smule._recover_session_in_place") as recovery:
+                # Recovery injects cookies but does not rewrite the already-rendered
+                # Redux login state; the page can still report logged-out until reload.
+                result = _wait_for_save(page, job, logs.append, timeout_sec=5)
+
+            recovery.assert_called_once()
+            self.assertEqual(result["arr_key"], "arr-stale")
+
+    def test_wait_for_save_recovers_from_rejected_save_and_waits_for_retry(self) -> None:
+        page = FakeSavePage()
+        page.wait_actions = ["response", "response"]
+        page.responses = [
+            FakeSaveResponse(401, {"error": "not logged in"}),
+            FakeSaveResponse(200, {"arr_key": "arr-2", "webUrl": "/song/y"}),
+        ]
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            job = Job(dir=Path(td), data={})
+            with mock.patch("smule_auto.smule._recover_session_in_place") as recovery:
+                result = _wait_for_save(page, job, logs.append, timeout_sec=5)
+
+            recovery.assert_called_once()
+            self.assertEqual(result["status"], 200)
+            self.assertEqual(result["arr_key"], "arr-2")
+            auth_error = json.loads((job.work_dir / "save_auth_error.json").read_text(encoding="utf-8"))
+            self.assertEqual(auth_error["status"], 401)
+            final_save = json.loads((job.work_dir / "save_response.json").read_text(encoding="utf-8"))
+            self.assertEqual(final_save["status"], 200)
+            self.assertTrue(any("rejected Save with HTTP 401" in line for line in logs))
+            self.assertGreaterEqual(page.front_calls, 2)
+
+    def test_wait_for_save_headless_auth_failure_does_not_open_login(self) -> None:
+        page = FakeSavePage()
+        page.wait_actions = ["response"]
+        page.responses = [FakeSaveResponse(401, {"error": "unauthorized"})]
+        with tempfile.TemporaryDirectory() as td:
+            job = Job(dir=Path(td), data={"smule": {"headless": True}})
+            with mock.patch("smule_auto.smule._recover_session_in_place") as recovery:
+                with self.assertRaises(SessionLostError) as ctx:
+                    _wait_for_save(page, job, noop_log, timeout_sec=5)
+            recovery.assert_not_called()
+            self.assertIn("not saved to the account", str(ctx.exception))
+            saved = json.loads((job.work_dir / "save_response.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], 401)
+            self.assertTrue((job.work_dir / "save_auth_error.json").exists())
+
+    def test_recover_session_in_place_imports_cookies_without_closing_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage_profile = (Path(td) / "profile").resolve()
+            stage_profile.mkdir()
+            job = Job(dir=Path(td) / "job", data={"smule": {"profile_dir": str(stage_profile)}})
+            page = FakeRecoverPage()
+            logs: list[str] = []
+            seen: dict[str, Any] = {}
+            cookies = [
+                {
+                    "name": "_smule_session",
+                    "value": "session-value",
+                    "domain": ".smule.com",
+                    "path": "/",
+                    "expires": 2000000000,
+                    "httpOnly": True,
+                    "secure": True,
+                    "sameSite": "Lax",
+                },
+                {
+                    "name": "_smule_web_session",
+                    "value": "web-value",
+                    "domain": ".smule.com",
+                    "path": "/",
+                    "expires": 2000000000,
+                    "httpOnly": True,
+                    "secure": True,
+                    "sameSite": "Lax",
+                },
+                {
+                    "name": "SID",
+                    "value": "google",
+                    "domain": ".google.com",
+                    "path": "/",
+                    "expires": 2000000000,
+                },
+            ]
+
+            def fake_login(job_arg: Any, log_arg: Any, *, timeout_sec: Any = None, profile: Any = None) -> None:
+                seen["login_profile"] = Path(profile).resolve()
+                seen["login_timeout"] = timeout_sec
+                self.assertTrue(seen["login_profile"].is_dir())
+                self.assertNotEqual(seen["login_profile"], stage_profile)
+
+            def fake_read(profile_arg: Path, *, channel: str = "chrome", sandbox: Any = None) -> list[dict[str, Any]]:
+                seen["read_profile"] = Path(profile_arg).resolve()
+                seen["read_channel"] = channel
+                return cookies
+
+            with (
+                mock.patch("smule_auto.smule.login_with_normal_chrome", side_effect=fake_login),
+                mock.patch("smule_auto.smule._read_profile_cookies", side_effect=fake_read),
+            ):
+                result = _recover_session_in_place(page, job, logs.append, login_timeout_sec=42)
+
+            self.assertEqual(seen["login_profile"], seen["read_profile"])
+            self.assertEqual(seen["login_timeout"], 42)
+            self.assertFalse(seen["login_profile"].exists())
+            self.assertEqual(
+                [c["name"] for c in page.context.added],
+                ["_smule_session", "_smule_web_session"],
+            )
+            self.assertEqual(result["cookie_count"], 2)
+            self.assertEqual(result["auth_cookie_names"], ["_smule_session", "_smule_web_session"])
+            self.assertTrue(any("SMULE SESSION LOST" in line for line in logs))
+            self.assertTrue(any("Staged upload preserved" in line for line in logs))
+
+    def test_recover_session_in_place_rejects_login_without_smule_cookies(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job = Job(dir=Path(td) / "job", data={})
+            page = FakeRecoverPage()
+            with (
+                mock.patch("smule_auto.smule.login_with_normal_chrome"),
+                mock.patch(
+                    "smule_auto.smule._read_profile_cookies",
+                    return_value=[
+                        {
+                            "name": "SID",
+                            "value": "google",
+                            "domain": ".google.com",
+                            "path": "/",
+                        }
+                    ],
+                ),
+            ):
+                with self.assertRaises(SessionLostError) as ctx:
+                    _recover_session_in_place(page, job, noop_log, login_timeout_sec=10)
+            self.assertIn("without saving a Smule login session", str(ctx.exception))
+            self.assertEqual(page.context.added, [])
 
 
 if __name__ == "__main__":
